@@ -1,0 +1,30 @@
+name: Publish APK Release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: VIBEIFY-apk
+          run-id: 51568084959
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifact
+      - name: Create release with APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -R artifact
+          APK=$(find artifact -name '*.apk' | head -1)
+          test -n "$APK"
+          cp "$APK" vibeify.apk
+          ls -lh vibeify.apk
+          if gh release view v4.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v4.0 vibeify.apk --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create v4.0 vibeify.apk --title "VIBEIFY 4.0" --notes "VIBEIFY Android 4.0 (versionCode 5)" --repo "$GITHUB_REPOSITORY"
+          fi
