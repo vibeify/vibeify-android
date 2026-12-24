@@ -20,8 +20,8 @@ jobs:
           test -n "$APK"
           cp "$APK" vibeify.apk
           ls -lh vibeify.apk
-          if gh release view v4.1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload v4.1 vibeify.apk --clobber --repo "$GITHUB_REPOSITORY"
+          if gh release view v4.2 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v4.2 vibeify.apk --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create v4.1 vibeify.apk --title "VIBEIFY 4.1" --notes "VIBEIFY Android 4.1 (versionCode 6)" --repo "$GITHUB_REPOSITORY"
+            gh release create v4.2 vibeify.apk --title "VIBEIFY 4.2" --notes "VIBEIFY Android 4.2 (versionCode 7)" --repo "$GITHUB_REPOSITORY"
           fi
