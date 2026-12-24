@@ -1,1 +1,5 @@
-# Add project specific ProGuard rules here.
+-keep class com.vibeify.app.** { *; }
+-keepattributes Signature,InnerClasses,EnclosingMethod
+-keep class com.google.gson.** { *; }
+-dontwarn okhttp3.**
+-dontwarn retrofit2.**
