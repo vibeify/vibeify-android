@@ -16,7 +16,7 @@ android {
     signingConfigs {
         create("release") {
             storeFile = file(System.getProperty("user.home") + "/.android/debug.keystore")
-            storePassword = "android"; keyAlias = "vibeify"; keyPassword = "android"
+            storePassword = "android"; keyAlias = "androiddebugkey"; keyPassword = "android"
         }
     }
     buildTypes {
