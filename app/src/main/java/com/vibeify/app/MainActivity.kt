@@ -23,7 +23,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
-import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.*; import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -259,7 +259,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 
 @Composable fun Header() {
     Row(Modifier.fillMaxWidth().padding(20.dp, 18.dp, 20.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Image(painterResource(R.drawable.logo), "VIBEIFY logo",
+        Image(painterResource(R.mipmap.ic_launcher), "VIBEIFY logo",
             Modifier.size(42.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
         Spacer(Modifier.width(12.dp))
         Column { Text("VIBEIFY", color = Color.White, fontWeight = FontWeight.Black, fontSize = 20.sp)
@@ -536,7 +536,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         Column(Modifier.fillMaxSize().padding(24.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) { Icon(Icons.Default.KeyboardArrowDown, "Close", tint = Color.White) }
-                Image(painterResource(R.drawable.logo), "VIBEIFY logo", Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)), contentScale = ContentScale.Crop)
+                Image(painterResource(R.mipmap.ic_launcher), "VIBEIFY logo", Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)), contentScale = ContentScale.Crop)
                 Spacer(Modifier.width(10.dp))
                 Text("NOW PLAYING", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 IconButton(onClick = { showLyrics = !showLyrics }) {
@@ -765,7 +765,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 @Composable fun MaintenanceScreen() {
     Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center) {
-        Image(painterResource(R.drawable.logo), "VIBEIFY logo", Modifier.size(76.dp).clip(RoundedCornerShape(20.dp)), contentScale = ContentScale.Crop)
+        Image(painterResource(R.mipmap.ic_launcher), "VIBEIFY logo", Modifier.size(76.dp).clip(RoundedCornerShape(20.dp)), contentScale = ContentScale.Crop)
         Spacer(Modifier.height(18.dp))
         Text("VIBEIFY is taking a short break", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
         Text("We will be back soon. Please try again later.", color = Muted)
@@ -782,7 +782,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     fun done(msg: String?) { busy = false; if (msg == null) onClose() else error = msg }
     AlertDialog(onDismissRequest = onClose,
         title = { Row(verticalAlignment = Alignment.CenterVertically) {
-            Image(painterResource(R.drawable.logo), "VIBEIFY logo", Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Crop)
+            Image(painterResource(R.mipmap.ic_launcher), "VIBEIFY logo", Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Crop)
             Spacer(Modifier.width(12.dp))
             Text(if (signUp) "Create your account" else "Welcome back") } },
         text = { Column {
