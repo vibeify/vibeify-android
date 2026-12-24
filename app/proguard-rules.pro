@@ -3,3 +3,5 @@
 -keep class com.google.gson.** { *; }
 -dontwarn okhttp3.**
 -dontwarn retrofit2.**
+-dontwarn com.google.firebase.**
+-keep class com.google.firebase.** { *; }
