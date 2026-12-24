@@ -31,7 +31,7 @@ interface OvhApi {
 interface VersionApi { @GET("version.json") suspend fun get(): VersionInfo }
 
 object Api {
-    private val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val client = OkHttpClient.Builder().addInterceptor { it.proceed(it.request().newBuilder().header("User-Agent","VIBEIFY Android").build()) }.connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
     private fun <T> make(base: String, cls: Class<T>): T = Retrofit.Builder().baseUrl(base).client(client)
         .addConverterFactory(GsonConverterFactory.create()).build().create(cls)
     val saavn: SaavnApi = make("https://saavn-extension.work06731.workers.dev/", SaavnApi::class.java)
@@ -39,10 +39,10 @@ object Api {
     val ovh: OvhApi = make("https://api.lyrics.ovh/", OvhApi::class.java)
     val version: VersionApi = make("https://vibeify.github.io/", VersionApi::class.java)
 
-    suspend fun search(q: String): List<Track> = try {
+    suspend fun search(q: String): List<Track> { repeat(2) { val r = try {
         saavn.search(q).tracks.filter { it.id.isNotBlank() }
             .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
-    } catch (e: Exception) { emptyList() }
+    } catch (e: Exception) { emptyList() }; if (r.isNotEmpty()) return r }; return emptyList() }
 
     data class Line(val timeMs: Long, val text: String)
     suspend fun lyrics(track: Track): List<Line> {

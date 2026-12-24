@@ -125,7 +125,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             val v = withContext(Dispatchers.IO) { Api.version.get() }
             val prefs = ctx.getSharedPreferences("vibeify", 0)
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            if (v.versionCode > 5 && prefs.getString("updatePopupDate", "") != today) {
+            if (v.versionCode > 6 && prefs.getString("updatePopupDate", "") != today) {
                 prefs.edit().putString("updatePopupDate", today).apply(); update = v
             }
         } catch (e: Exception) { }
@@ -134,7 +134,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         liked = if (liked.any { it.id == t.id }) liked.filter { it.id != t.id } else liked + t
         saveLiked(ctx, liked)
     }
-    Box(Modifier.fillMaxSize().background(Bg)) {
+    Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f)) {
                 when (tab) {
@@ -182,10 +182,17 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 
 @Composable fun HomeScreen(player: PlayerState) {
     var sections by remember { mutableStateOf<Map<String, List<Track>>>(emptyMap()) }
-    LaunchedEffect(Unit) {
-        val queries = linkedMapOf("Trending Music" to "trending hindi songs", "Romantic" to "romantic hindi",
-            "Punjabi Hits" to "punjabi hits", "English" to "english hits", "New Releases" to "new hindi songs")
-        sections = withContext(Dispatchers.IO) { queries.mapValues { Api.search(it.value) } }
+    var loading by remember { mutableStateOf(true) }
+    var retry by remember { mutableIntStateOf(0) }
+    LaunchedEffect(retry) {
+        loading = true; sections = emptyMap()
+        val queries = linkedMapOf("Trending Music" to "arijit singh", "Romantic" to "romantic hindi songs",
+            "Punjabi Hits" to "punjabi songs", "English" to "english songs", "New Releases" to "new hindi songs")
+        coroutineScope { queries.forEach { (title, q) -> launch(Dispatchers.IO) {
+            var tracks = Api.search(q); if (tracks.isEmpty()) tracks = Api.search("hindi songs")
+            withContext(Dispatchers.Main) { if (tracks.isNotEmpty()) sections = sections + (title to tracks) }
+        } } }
+        loading = false
     }
     LazyColumn(Modifier.fillMaxSize()) {
         item { Header() }
@@ -193,7 +200,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             Box(Modifier.padding(20.dp, 8.dp).fillMaxWidth().clip(RoundedCornerShape(28.dp))
                 .background(Brush.linearGradient(listOf(Cobalt, Color(0xFF10182E)))).padding(24.dp)) {
                 Column {
-                    Text("Feel the music.", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Black)
+                    Text("Feel the music.", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Black)
                     Text("Millions of songs, synced lyrics and a player that feels alive.", color = Color(0xFFD6E2FF))
                     Spacer(Modifier.height(16.dp))
                     Row {
@@ -207,8 +214,14 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 }
             }
         }
-        if (sections.isEmpty()) item { Box(Modifier.fillMaxWidth().padding(40.dp), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = Accent) } }
+        if (loading && sections.isEmpty()) item { Column(Modifier.padding(20.dp)) {
+            repeat(3) { Box(Modifier.fillMaxWidth().height(72.dp).clip(RoundedCornerShape(18.dp)).background(Card)); Spacer(Modifier.height(12.dp)) }
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) } } }
+        if (!loading && sections.isEmpty()) item { Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("Songs could not load.", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text("Check your internet connection and try again.", color = Muted)
+            Spacer(Modifier.height(14.dp))
+            Button(onClick = { retry++ }, colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) { Text("Try again") } } }
         sections["Trending Music"]?.take(6)?.let { quick ->
             item { SectionTitle("Quick Picks") }
             item {
@@ -364,7 +377,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 @Composable fun FullPlayer(player: PlayerState, liked: List<Track>, onLike: (Track) -> Unit, onClose: () -> Unit) {
     val t = player.current ?: return
     var showLyrics by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxSize().background(Bg)) {
+    Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
         AsyncImage(t.art, null, Modifier.fillMaxSize().blur(60.dp), contentScale = ContentScale.Crop)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Black.copy(.45f), Bg))))
         Column(Modifier.fillMaxSize().padding(24.dp)) {
