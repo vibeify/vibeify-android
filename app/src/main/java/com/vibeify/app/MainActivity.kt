@@ -1,16 +1,17 @@
 package com.vibeify.app
 
-import android.Manifest
+import android.app.Activity
+import android.app.DownloadManager
+import android.os.Environment
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.*
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -25,7 +26,10 @@ import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.core.content.ContextCompat
@@ -48,9 +52,9 @@ val Muted = Color(0xFFB8BDB8); val Accent = Color(0xFF7FA6FF)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-        setContent { MaterialTheme(colorScheme = darkColorScheme(primary = Cobalt, background = Bg, surface = Card)) { App() } }
+        // First open: English rationale dialog, then notification + storage/media
+        // permission request (see Permissions.kt). Later opens go straight in.
+        setContent { MaterialTheme(colorScheme = darkColorScheme(primary = Cobalt, background = Bg, surface = Card)) { PermissionGate { App() } } }
     }
 }
 
@@ -62,6 +66,11 @@ class PlayerState(val ctx: Context) {
     var position by mutableLongStateOf(0L)
     var duration by mutableLongStateOf(0L)
     var loading by mutableStateOf(false)
+    var shuffle by mutableStateOf(false)
+    var repeat by mutableIntStateOf(0) // 0 off, 1 all, 2 one
+    var sleepAt by mutableLongStateOf(0L)
+    var quality by mutableStateOf(ctx.getSharedPreferences("vibeify",0).getString("quality","High") ?: "High")
+    var onTrackStarted: ((Track) -> Unit)? = null
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val current: Track? get() = queue.getOrNull(index)
 
@@ -73,11 +82,11 @@ class PlayerState(val ctx: Context) {
             c.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(p: Boolean) { playing = p }
                 override fun onPlaybackStateChanged(s: Int) {
-                    if (s == Player.STATE_ENDED) next()
+                    if (s == Player.STATE_ENDED) next(auto = true)
                     duration = c.duration.coerceAtLeast(0)
                 }
             })
-            scope.launch { while (true) { position = c.currentPosition; if (c.duration > 0) duration = c.duration; delay(400) } }
+            scope.launch { while (true) { position = c.currentPosition; if (c.duration > 0) duration = c.duration; if (sleepAt in 1..System.currentTimeMillis()) { c.pause(); sleepAt = 0 }; delay(250) } }
         }, MoreExecutors.directExecutor())
     }
     fun play(list: List<Track>, i: Int) { queue = list; index = i; startCurrent() }
@@ -88,14 +97,42 @@ class PlayerState(val ctx: Context) {
             val url = withContext(Dispatchers.IO) { try { Api.saavn.stream(t.id).url } catch (e: Exception) { null } }
             loading = false
             if (url.isNullOrBlank()) { next(); return@launch }
-            val item = MediaItem.Builder().setUri(url).setMediaId(t.id)
+            // Custom cache key = track id, so the on-phone song cache hits even
+            // when the stream URL changes between plays.
+            val item = MediaItem.Builder().setUri(url).setMediaId(t.id).setCustomCacheKey(t.id)
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist)
                     .setArtworkUri(Uri.parse(t.art)).build()).build()
-            c.setMediaItem(item); c.prepare(); c.play()
+            c.setMediaItem(item); c.prepare(); c.play(); onTrackStarted?.invoke(t)
         }
     }
     fun toggle() { controller?.let { if (it.isPlaying) it.pause() else it.play() } }
-    fun next() { if (index + 1 < queue.size) { index++; startCurrent() } }
+    fun next(auto: Boolean = false) {
+        if (auto && repeat == 2) { controller?.seekTo(0); controller?.play(); return }
+        advance()
+    }
+    fun advance() {
+        if (queue.isEmpty()) return
+        index = when {
+            shuffle && queue.size > 1 -> { var n = index; while (n == index) n = queue.indices.random(); n }
+            index + 1 < queue.size -> index + 1
+            repeat == 1 -> 0
+            else -> return
+        }; startCurrent()
+    }
+    fun playAt(i: Int) { if (i in queue.indices) { index = i; startCurrent() } }
+    fun removeAt(i: Int) { if (i in queue.indices && i != index) { queue = queue.filterIndexed { j,_ -> j != i }; if (i < index) index-- } }
+    fun setQuality(q: String) { quality = q; ctx.getSharedPreferences("vibeify",0).edit().putString("quality",q).apply() }
+    fun download(t: Track) {
+        if (!Cloud.canDownload) return
+        scope.launch {
+            val url = withContext(Dispatchers.IO) { try { Api.saavn.stream(t.id).url } catch (e: Exception) { null } } ?: return@launch
+            val req = DownloadManager.Request(Uri.parse(url))
+                .setTitle(t.title).setDescription(t.artist)
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_MUSIC, "VIBEIFY/${t.title.replace(Regex("[^A-Za-z0-9 _-]"),"")}.m4a")
+            (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+        }
+    }
     fun prev() { if (position > 3000) controller?.seekTo(0) else if (index > 0) { index--; startCurrent() } }
     fun seek(ms: Long) { controller?.seekTo(ms); position = ms }
 }
@@ -110,14 +147,52 @@ fun saveLiked(ctx: Context, list: List<Track>) {
         .put("artist", it.artist).put("duration", it.duration).put("art", it.art)) }
     ctx.getSharedPreferences("vibeify", 0).edit().putString("liked", arr.toString()).apply()
 }
+fun loadTracks(ctx: Context, key: String): List<Track> = try {
+    val arr = JSONArray(ctx.getSharedPreferences("vibeify", 0).getString(key, "[]"))
+    (0 until arr.length()).map { val o = arr.getJSONObject(it)
+        Track(o.optString("id"), o.optString("title"), o.optString("artist"), o.optInt("duration"), o.optString("art")) }
+} catch (e: Exception) { emptyList() }
+fun saveTracks(ctx: Context, key: String, list: List<Track>) {
+    val arr = JSONArray(); list.forEach { arr.put(JSONObject().put("id", it.id).put("title", it.title)
+        .put("artist", it.artist).put("duration", it.duration).put("art", it.art)) }
+    ctx.getSharedPreferences("vibeify", 0).edit().putString(key, arr.toString()).apply()
+}
+fun loadPlaylists(ctx: Context): List<Playlist> = try {
+    val arr = JSONArray(ctx.getSharedPreferences("vibeify",0).getString("playlists","[]"))
+    (0 until arr.length()).map { val o=arr.getJSONObject(it); val ta=o.optJSONArray("tracks") ?: JSONArray()
+        Playlist(o.optString("id"), o.optString("name"), o.optString("description"),
+        (0 until ta.length()).map { val t=ta.getJSONObject(it); Track(t.optString("id"),t.optString("title"),t.optString("artist"),t.optInt("duration"),t.optString("art")) },
+        o.optLong("createdAt")) }
+} catch (e: Exception) { emptyList() }
+fun savePlaylists(ctx: Context, list: List<Playlist>) {
+    val arr=JSONArray(); list.forEach { p -> val ta=JSONArray(); p.tracks.forEach { ta.put(JSONObject().put("id",it.id).put("title",it.title).put("artist",it.artist).put("duration",it.duration).put("art",it.art)) }
+        arr.put(JSONObject().put("id",p.id).put("name",p.name).put("description",p.description).put("createdAt",p.createdAt).put("tracks",ta)) }
+    ctx.getSharedPreferences("vibeify",0).edit().putString("playlists",arr.toString()).apply()
+}
 fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02d".format(s / 60, s % 60) }
 
 @Composable fun App() {
     val ctx = LocalContext.current
+    LaunchedEffect(Unit) { Cloud.init(ctx) }
     val player = remember { PlayerState(ctx).also { it.connect() } }
+    var recent by remember { mutableStateOf(loadTracks(ctx, "recent")) }
+    var playlists by remember { mutableStateOf(loadPlaylists(ctx)) }
+    var showAuth by remember { mutableStateOf(false) }
+    var liked by remember { mutableStateOf(loadLiked(ctx)) }
+    val likedState = rememberUpdatedState(liked); val playlistsState = rememberUpdatedState(playlists); val recentState = rememberUpdatedState(recent)
+    LaunchedEffect(player) { player.onTrackStarted = { t ->
+        val nr = (listOf(t) + recentState.value.filter { it.id != t.id }).take(50); recent = nr
+        saveTracks(ctx, "recent", nr); Cloud.syncLibrary(likedState.value, playlistsState.value, nr) } }
+    LaunchedEffect(Cloud.user?.uid) {
+        if (Cloud.user != null) Cloud.pullLibrary { cl, cp, cr ->
+            liked = (cl + liked).distinctBy { it.id }; saveLiked(ctx, liked)
+            playlists = (cp + playlists).distinctBy { it.id }; savePlaylists(ctx, playlists)
+            recent = (cr + recent).distinctBy { it.id }.take(50); saveTracks(ctx, "recent", recent)
+            Cloud.syncLibrary(liked, playlists, recent)
+        }
+    }
     var tab by remember { mutableIntStateOf(0) }
     var showPlayer by remember { mutableStateOf(false) }
-    var liked by remember { mutableStateOf(loadLiked(ctx)) }
     var update by remember { mutableStateOf<VersionInfo?>(null) }
     LaunchedEffect(Unit) {
         delay(1500)
@@ -125,23 +200,28 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             val v = withContext(Dispatchers.IO) { Api.version.get() }
             val prefs = ctx.getSharedPreferences("vibeify", 0)
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            if (v.versionCode > 6 && prefs.getString("updatePopupDate", "") != today) {
+            if (v.versionCode > 7 && prefs.getString("updatePopupDate", "") != today) {
                 prefs.edit().putString("updatePopupDate", today).apply(); update = v
             }
         } catch (e: Exception) { }
     }
     fun toggleLike(t: Track) {
-        liked = if (liked.any { it.id == t.id }) liked.filter { it.id != t.id } else liked + t
-        saveLiked(ctx, liked)
+        liked = if (liked.any { it.id == t.id }) liked.filter { it.id != t.id } else listOf(t) + liked
+        saveLiked(ctx, liked); Cloud.syncLibrary(liked, playlists, recent)
     }
     Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f)) {
-                when (tab) {
-                    0 -> HomeScreen(player)
-                    1 -> SearchScreen(player)
-                    2 -> DiscoverScreen(player)
-                    else -> LibraryScreen(player, liked)
+                if (Cloud.configLoaded && !Cloud.config.siteEnabled && !Cloud.isAdmin) MaintenanceScreen()
+                else AnimatedContent(tab, transitionSpec = { fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it/8 } togetherWith fadeOut(tween(160)) }, label = "tab") { t ->
+                    when (t) {
+                        0 -> HomeScreen(player, recent)
+                        1 -> SearchScreen(player)
+                        2 -> DiscoverScreen(player)
+                        else -> LibraryScreen(player, liked, recent, playlists,
+                            onPlaylists = { playlists = it; savePlaylists(ctx,it); Cloud.syncLibrary(liked,it,recent) },
+                            onAuth = { showAuth = true })
+                    }
                 }
             }
             if (player.current != null) MiniPlayer(player, liked, { toggleLike(it) }) { showPlayer = true }
@@ -157,8 +237,9 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             }
         }
         AnimatedVisibility(showPlayer && player.current != null, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
-            FullPlayer(player, liked, { toggleLike(it) }) { showPlayer = false }
+            FullPlayer(player, liked, { toggleLike(it) }, playlists, { playlists = it; savePlaylists(ctx,it); Cloud.syncLibrary(liked,it,recent) }) { showPlayer = false }
         }
+        if (showAuth) AuthDialog { showAuth = false }
         update?.let { v ->
             AlertDialog(onDismissRequest = { update = null },
                 title = { Text("New version available • v${v.versionName}") },
@@ -180,7 +261,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     }
 }
 
-@Composable fun HomeScreen(player: PlayerState) {
+@Composable fun HomeScreen(player: PlayerState, recent: List<Track> = emptyList()) {
     var sections by remember { mutableStateOf<Map<String, List<Track>>>(emptyMap()) }
     var loading by remember { mutableStateOf(true) }
     var retry by remember { mutableIntStateOf(0) }
@@ -215,7 +296,9 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             }
         }
         if (loading && sections.isEmpty()) item { Column(Modifier.padding(20.dp)) {
-            repeat(3) { Box(Modifier.fillMaxWidth().height(72.dp).clip(RoundedCornerShape(18.dp)).background(Card)); Spacer(Modifier.height(12.dp)) }
+            val shimmer = rememberInfiniteTransition(label="shimmer")
+            val alpha by shimmer.animateFloat(.35f,.8f, infiniteRepeatable(tween(700), RepeatMode.Reverse), label="alpha")
+            repeat(3) { Box(Modifier.fillMaxWidth().height(72.dp).clip(RoundedCornerShape(18.dp)).background(Card.copy(alpha=alpha))); Spacer(Modifier.height(12.dp)) }
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) } } }
         if (!loading && sections.isEmpty()) item { Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text("Songs could not load.", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
@@ -243,6 +326,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 }
             }
         }
+        if (recent.isNotEmpty()) { item { SectionTitle("Recently Played") }; item { TrackRow(recent, player) } }
         sections.forEach { (title, tracks) ->
             if (tracks.isNotEmpty()) {
                 item { SectionTitle(title) }
@@ -292,8 +376,12 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     var q by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Track>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
+    var history by remember { mutableStateOf(ctx.getSharedPreferences("vibeify",0).getString("searchHistory","")!!.split("\n").filter { it.isNotBlank() }) }
     val scope = rememberCoroutineScope()
     fun go(query: String) { if (query.isBlank()) return; searching = true
+        history = (listOf(query.trim()) + history.filter { !it.equals(query.trim(),true) }).take(10)
+        ctx.getSharedPreferences("vibeify",0).edit().putString("searchHistory",history.joinToString("\n")).apply()
         scope.launch { results = withContext(Dispatchers.IO) { Api.search(query) }; searching = false } }
     Column(Modifier.fillMaxSize()) {
         Header(); SectionTitle("Search")
@@ -307,6 +395,14 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             listOf("Arijit Singh", "Punjabi", "Romantic", "English Hits", "Old Gold", "Workout").forEach { chip ->
                 AssistChip(onClick = { q = chip; go(chip) }, label = { Text(chip) }, modifier = Modifier.padding(end = 8.dp))
             }
+        }
+        if (results.isEmpty() && history.isNotEmpty() && !searching) {
+            Row(Modifier.padding(horizontal=20.dp), verticalAlignment=Alignment.CenterVertically) {
+                Text("Recent searches", color=Color.White, fontWeight=FontWeight.Bold, modifier=Modifier.weight(1f))
+                TextButton(onClick={ history=emptyList(); ctx.getSharedPreferences("vibeify",0).edit().remove("searchHistory").apply() }) { Text("Clear") }
+            }
+            history.forEach { h -> Row(Modifier.fillMaxWidth().clickable{ q=h; go(h) }.padding(20.dp,10.dp), verticalAlignment=Alignment.CenterVertically) {
+                Icon(Icons.Default.History,null,tint=Muted); Spacer(Modifier.width(12.dp)); Text(h,color=Color.White) } }
         }
         if (searching) Box(Modifier.fillMaxWidth().padding(30.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) }
         else if (results.isEmpty()) Text("Search millions of songs.", color = Muted, modifier = Modifier.padding(20.dp))
@@ -337,19 +433,57 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     }
 }
 
-@Composable fun LibraryScreen(player: PlayerState, liked: List<Track>) {
+@Composable fun LibraryScreen(player: PlayerState, liked: List<Track>, recent: List<Track>,
+    playlists: List<Playlist>, onPlaylists: (List<Playlist>) -> Unit, onAuth: () -> Unit) {
+    var selected by remember { mutableStateOf<Playlist?>(null) }
+    var creating by remember { mutableStateOf(false) }
+    var newName by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize()) {
         Header(); SectionTitle("Library")
+        val u = Cloud.user
+        Box(Modifier.padding(horizontal=20.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Card).padding(18.dp)) {
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                if (!u?.photoUrl?.toString().isNullOrBlank()) AsyncImage(u!!.photoUrl.toString(),null,Modifier.size(52.dp).clip(CircleShape),contentScale=ContentScale.Crop)
+                else Box(Modifier.size(52.dp).clip(CircleShape).background(Cobalt),contentAlignment=Alignment.Center){ Icon(Icons.Default.Person,null,tint=Color.White) }
+                Spacer(Modifier.width(14.dp)); Column(Modifier.weight(1f)) {
+                    Text(u?.displayName?.ifBlank{null} ?: u?.email ?: "Guest listener",color=Color.White,fontWeight=FontWeight.Black,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    Text(when { Cloud.isAdmin -> "Admin • cloud sync on"; u!=null -> "Cloud sync on"; else -> "Log in to sync your library" },color=Muted,fontSize=12.sp)
+                }
+                if (u==null) Button(onClick=onAuth,colors=ButtonDefaults.buttonColors(containerColor=Cobalt)){ Text("Log in") }
+                else TextButton(onClick={ Cloud.signOut() }){ Text("Sign out") }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
         Box(Modifier.padding(horizontal = 20.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp))
             .background(Brush.linearGradient(listOf(Cobalt, Color(0xFF5B3DF0)))).padding(22.dp)) {
             Column { Icon(Icons.Default.Favorite, null, tint = Color.White)
                 Text("Liked Songs", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
                 Text("${liked.size} songs", color = Color(0xFFD6E2FF)) }
         }
+        Row(Modifier.padding(20.dp,16.dp,20.dp,4.dp),verticalAlignment=Alignment.CenterVertically){
+            Text("Your Playlists",color=Color.White,fontSize=20.sp,fontWeight=FontWeight.Black,modifier=Modifier.weight(1f))
+            IconButton(onClick={ creating=true }){ Icon(Icons.Default.Add,"Create playlist",tint=Accent) }
+        }
+        playlists.forEach { pl ->
+            Row(Modifier.fillMaxWidth().clickable{ selected=pl }.padding(20.dp,10.dp),verticalAlignment=Alignment.CenterVertically){
+                Box(Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)).background(Cobalt.copy(.45f)),contentAlignment=Alignment.Center){ Icon(Icons.Default.QueueMusic,null,tint=Color.White) }
+                Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)){ Text(pl.name,color=Color.White,fontWeight=FontWeight.Bold); Text("${pl.tracks.size} songs",color=Muted,fontSize=12.sp) }
+                IconButton(onClick={ onPlaylists(playlists.filter{it.id!=pl.id}) }){ Icon(Icons.Default.Delete,"Delete",tint=Muted) }
+            }
+        }
+        if (recent.isNotEmpty()) { SectionTitle("Recently Played"); TrackRow(recent,player) }
         Spacer(Modifier.height(10.dp))
         if (liked.isEmpty()) Text("Tap the heart on any song and it will live here.", color = Muted, modifier = Modifier.padding(20.dp))
-        else TrackList(liked, player)
+        else Box(Modifier.weight(1f)) { TrackList(liked, player) }
     }
+    selected?.let { pl -> AlertDialog(onDismissRequest={selected=null},title={Text(pl.name)},
+        text={ if(pl.tracks.isEmpty()) Text("No songs yet. Add songs from the player.") else Column{ pl.tracks.take(8).forEach{ Text(it.title,maxLines=1,overflow=TextOverflow.Ellipsis) } } },
+        confirmButton={ TextButton(onClick={ if(pl.tracks.isNotEmpty()) player.play(pl.tracks,0); selected=null }){ Text("Play") } },
+        dismissButton={ TextButton(onClick={selected=null}){ Text("Close") } }) }
+    if (creating) AlertDialog(onDismissRequest={creating=false},title={Text("Create playlist")},
+        text={ OutlinedTextField(newName,{newName=it},label={Text("Playlist name")},singleLine=true) },
+        confirmButton={ TextButton(onClick={ if(newName.isNotBlank()){ onPlaylists(listOf(Playlist(System.currentTimeMillis().toString(),newName.trim(),"",emptyList(),System.currentTimeMillis()))+playlists); newName=""; creating=false } }){ Text("Create") } },
+        dismissButton={ TextButton(onClick={creating=false}){ Text("Cancel") } })
 }
 
 @Composable fun MiniPlayer(player: PlayerState, liked: List<Track>, onLike: (Track) -> Unit, onOpen: () -> Unit) {
@@ -371,12 +505,21 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 else Icon(if (player.playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Play", tint = Color.White, modifier = Modifier.size(32.dp)) }
             IconButton(onClick = { player.next() }) { Icon(Icons.Default.SkipNext, "Next", tint = Color.White) }
         }
+        val dur = if (player.duration>0) player.duration else t.duration*1000L
+        Spacer(Modifier.height(8.dp))
+        LinearProgressIndicator(progress={ if(dur>0) (player.position.toFloat()/dur).coerceIn(0f,1f) else 0f },
+            modifier=Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),color=Color.White,trackColor=Color.White.copy(.25f))
     }
 }
 
-@Composable fun FullPlayer(player: PlayerState, liked: List<Track>, onLike: (Track) -> Unit, onClose: () -> Unit) {
+@Composable fun FullPlayer(player: PlayerState, liked: List<Track>, onLike: (Track) -> Unit, playlists: List<Playlist> = emptyList(), onPlaylists: (List<Playlist>) -> Unit = {}, onClose: () -> Unit) {
     val t = player.current ?: return
     var showLyrics by remember { mutableStateOf(false) }
+    var showQueue by remember { mutableStateOf(false) }
+    var showSleep by remember { mutableStateOf(false) }
+    var showQuality by remember { mutableStateOf(false) }
+    var showAdd by remember { mutableStateOf(false) }
+    val artScale by animateFloatAsState(if (player.playing) 1f else .94f, tween(450), label="art")
     Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
         AsyncImage(t.art, null, Modifier.fillMaxSize().blur(60.dp), contentScale = ContentScale.Crop)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Black.copy(.45f), Bg))))
@@ -388,10 +531,10 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                     Icon(Icons.Default.Lyrics, "Lyrics", tint = if (showLyrics) Accent else Color.White) }
             }
             if (showLyrics) {
-                LyricsView(t, player.position, Modifier.weight(1f)) { player.seek(it) }
+                LyricsView(t, player.position, player.playing, Modifier.weight(1f)) { player.seek(it) }
             } else {
                 Spacer(Modifier.height(16.dp))
-                AsyncImage(t.art, null, Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(28.dp))
+                AsyncImage(t.art, null, Modifier.fillMaxWidth().aspectRatio(1f).graphicsLayer(scaleX=artScale,scaleY=artScale).clip(RoundedCornerShape(28.dp))
                     .shadow(24.dp, RoundedCornerShape(28.dp)), contentScale = ContentScale.Crop)
                 Spacer(Modifier.height(24.dp))
                 Text(t.title, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Black, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -406,10 +549,10 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 Text(fmt(player.position), color = Muted, fontSize = 12.sp); Spacer(Modifier.weight(1f))
                 Text(fmt(dur), color = Muted, fontSize = 12.sp)
             }
-            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.SpaceEvenly,
+            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { onLike(t) }) {
-                    Icon(if (liked.any { it.id == t.id }) Icons.Default.Favorite else Icons.Default.FavoriteBorder, "Like", tint = Color.White) }
+                IconButton(onClick = { player.shuffle = !player.shuffle }) {
+                    Icon(Icons.Default.Shuffle, "Shuffle", tint = if (player.shuffle) Accent else Color.White) }
                 IconButton(onClick = { player.prev() }) { Icon(Icons.Default.SkipPrevious, "Previous", tint = Color.White, modifier = Modifier.size(40.dp)) }
                 Box(Modifier.size(72.dp).clip(CircleShape).background(Color.White).clickable { player.toggle() },
                     contentAlignment = Alignment.Center) {
@@ -417,34 +560,212 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                     else Icon(if (player.playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Play", tint = Bg, modifier = Modifier.size(40.dp))
                 }
                 IconButton(onClick = { player.next() }) { Icon(Icons.Default.SkipNext, "Next", tint = Color.White, modifier = Modifier.size(40.dp)) }
-                IconButton(onClick = { showLyrics = !showLyrics }) { Icon(Icons.Default.Lyrics, "Lyrics", tint = Color.White) }
+                IconButton(onClick = { player.repeat = (player.repeat + 1) % 3 }) {
+                    Icon(if (player.repeat == 2) Icons.Default.RepeatOne else Icons.Default.Repeat, "Repeat",
+                        tint = if (player.repeat > 0) Accent else Color.White) }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                IconButton(onClick = { onLike(t) }) {
+                    Icon(if (liked.any { it.id == t.id }) Icons.Default.Favorite else Icons.Default.FavoriteBorder, "Like", tint = Color.White) }
+                IconButton(onClick = { showQueue = true }) { Icon(Icons.Default.QueueMusic, "Queue", tint = Color.White) }
+                IconButton(onClick = { showAdd = true }) { Icon(Icons.Default.PlaylistAdd, "Add to playlist", tint = Color.White) }
+                if (Cloud.canDownload) IconButton(onClick = { player.download(t) }) { Icon(Icons.Default.Download, "Download", tint = Color.White) }
+                IconButton(onClick = { showSleep = true }) { Icon(Icons.Default.Bedtime, "Sleep timer", tint = if (player.sleepAt>0) Accent else Color.White) }
+                IconButton(onClick = { showQuality = true }) { Icon(Icons.Default.HighQuality, "Quality", tint = Color.White) }
+                IconButton(onClick = { showLyrics = !showLyrics }) { Icon(Icons.Default.Lyrics, "Lyrics", tint = if (showLyrics) Accent else Color.White) }
+            }
+        }
+    }
+    if (showQueue) AlertDialog(onDismissRequest={showQueue=false},title={Text("Up next")},
+        text={ LazyColumn(Modifier.heightIn(max=420.dp)){ itemsIndexed(player.queue){ i,q ->
+            Row(Modifier.fillMaxWidth().clickable{ player.playAt(i); showQueue=false }.padding(vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
+                AsyncImage(q.art,null,Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)),contentScale=ContentScale.Crop)
+                Spacer(Modifier.width(10.dp)); Column(Modifier.weight(1f)){ Text(q.title,maxLines=1,overflow=TextOverflow.Ellipsis,fontWeight=if(i==player.index)FontWeight.Black else FontWeight.Normal); Text(q.artist,maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=12.sp) }
+                if(i!=player.index) IconButton(onClick={player.removeAt(i)}){ Icon(Icons.Default.Close,"Remove") }
+            } } } },
+        confirmButton={ TextButton(onClick={showQueue=false}){Text("Done")} })
+    if (showSleep) AlertDialog(onDismissRequest={showSleep=false},title={Text("Sleep timer")},
+        text={ Column{ listOf(0,5,10,15,30,45,60).forEach{ m -> TextButton(onClick={ player.sleepAt=if(m==0)0 else System.currentTimeMillis()+m*60000L; showSleep=false }){ Text(if(m==0)"Off" else "$m minutes") } } } },
+        confirmButton={ TextButton(onClick={showSleep=false}){Text("Close")} })
+    if (showQuality) AlertDialog(onDismissRequest={showQuality=false},title={Text("Audio quality")},
+        text={ Column{ listOf("Normal 96 kbps" to "Normal","Medium 160 kbps" to "Medium","High 320 kbps" to "High").forEach{ (label,value) ->
+            Row(Modifier.fillMaxWidth().clickable{player.setQuality(value);showQuality=false}.padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically){
+                RadioButton(player.quality==value,{player.setQuality(value);showQuality=false}); Text(label) } }
+            Text("Best available stream is used when a lower quality is not offered.",fontSize=12.sp) } },
+        confirmButton={ TextButton(onClick={showQuality=false}){Text("Done")} })
+    if (showAdd) AlertDialog(onDismissRequest={showAdd=false},title={Text("Add to playlist")},
+        text={ if(playlists.isEmpty()) Text("Create a playlist in Library first.") else Column{ playlists.forEach{ pl ->
+            TextButton(onClick={ onPlaylists(playlists.map{ if(it.id==pl.id && it.tracks.none{x->x.id==t.id}) it.copy(tracks=it.tracks+t) else it }); showAdd=false }){ Text(pl.name) } } } },
+        confirmButton={ TextButton(onClick={showAdd=false}){Text("Close")} })
+}
+
+// Apple Music-style synced lyrics: big bold lines, word-by-word light sweep
+// that stays slightly BEHIND the vocal (never ahead), spring auto-scroll
+// keeping the active line centred, blurred artwork bleed, tap line to seek.
+@Composable fun LyricsView(track: Track, position: Long, playing: Boolean, modifier: Modifier, onSeek: (Long) -> Unit) {
+    var result by remember(track.id) { mutableStateOf<Api.LyricsResult?>(null) }
+    var offsetMs by remember(track.id) { mutableLongStateOf(0L) }
+    LaunchedEffect(track.id) { result = withContext(Dispatchers.IO) { Api.lyrics(track) } }
+    val lines = result?.lines ?: emptyList()
+    val synced = result?.synced == true
+    // Smooth local clock: player position only ticks every 250ms, so
+    // interpolate at ~30fps between ticks and re-anchor on each tick.
+    var displayPos by remember(track.id) { mutableLongStateOf(position) }
+    LaunchedEffect(position) { if (kotlin.math.abs(position - displayPos) > 120) displayPos = position }
+    LaunchedEffect(playing, track.id) {
+        if (playing) { var last = System.currentTimeMillis()
+            while (true) { delay(33); val now = System.currentTimeMillis(); displayPos += now - last; last = now } }
+    }
+    // -100ms lead: the highlight trails the vocal slightly, never runs ahead.
+    val effective = displayPos - 100 + offsetMs
+    val active = remember(lines, effective, synced) {
+        if (!synced) -1 else { var idx = -1
+            for (i in lines.indices) { if (lines[i].timeMs <= effective) idx = i else break }; idx }
+    }
+    val listState = rememberLazyListState()
+    var userScrollAt by remember(track.id) { mutableLongStateOf(0L) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }.collect { if (it) userScrollAt = System.currentTimeMillis() }
+    }
+    LaunchedEffect(active) {
+        if (active >= 0 && System.currentTimeMillis() - userScrollAt > 4000) {
+            val viewport = listState.layoutInfo.viewportSize.height
+            // Centre the active line (~44% down, Apple Music style).
+            listState.animateScrollToItem(active, scrollOffset = -(viewport * 0.44f).toInt() + 70)
+        }
+    }
+    Box(modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))) {
+        AsyncImage(track.art, null, Modifier.matchParentSize().blur(70.dp), contentScale = ContentScale.Crop)
+        Box(Modifier.matchParentSize().background(Brush.verticalGradient(
+            listOf(Cobalt.copy(alpha = .35f), Color.Black.copy(alpha = .72f), Bg.copy(alpha = .92f)))))
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(18.dp, 12.dp, 18.dp, 0.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Lyrics", color = Color.White, fontWeight = FontWeight.Black, fontSize = 18.sp,
+                    modifier = Modifier.weight(1f))
+                if (synced) {
+                    TextButton(onClick = { offsetMs -= 250 }) { Text("-0.25s", color = Accent, fontSize = 12.sp) }
+                    TextButton(onClick = { offsetMs += 250 }) { Text("+0.25s", color = Accent, fontSize = 12.sp) }
+                }
+            }
+            result?.source?.let { src ->
+                Text(if (synced) "Synced lyrics via $src" else "Plain lyrics via $src",
+                    color = Color.White.copy(alpha = .55f), fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 18.dp))
+            }
+            when {
+                result == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = Accent) }
+                lines.isEmpty() -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    Text("Lyrics are not available for this song.", color = Muted) }
+                else -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(22.dp, 140.dp, 22.dp, 180.dp)) {
+                    itemsIndexed(lines) { i, line ->
+                        val dist = if (active < 0) 1 else kotlin.math.abs(i - active)
+                        val nextTime = lines.getOrNull(i + 1)?.timeMs
+                            ?: maxOf(line.timeMs + 4000, track.duration * 1000L)
+                        // Instrumental gap: empty space, same rhythm, no dots.
+                        if (synced && i > 0 && line.timeMs - lines[i - 1].timeMs > 8000)
+                            Spacer(Modifier.height(56.dp))
+                        LyricsLine(line.text, isActive = i == active, isPast = active >= 0 && i < active,
+                            distance = dist,
+                            progress = if (i == active && synced)
+                                ((effective - line.timeMs).toFloat() / maxOf(1L, nextTime - line.timeMs)).coerceIn(0f, 1f)
+                            else 0f) {
+                            if (line.timeMs >= 0) { userScrollAt = 0; onSeek(line.timeMs) }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-@Composable fun LyricsView(track: Track, position: Long, modifier: Modifier, onSeek: (Long) -> Unit) {
-    var lines by remember(track.id) { mutableStateOf<List<Api.Line>?>(null) }
-    LaunchedEffect(track.id) { lines = withContext(Dispatchers.IO) { Api.lyrics(track) } }
-    val listState = rememberLazyListState()
-    val active = remember(lines, position) {
-        val ls = lines ?: return@remember -1
-        var idx = -1; ls.forEachIndexed { i, l -> if (l.timeMs in 0..position) idx = i }; idx
+@Composable fun LyricsLine(text: String, isActive: Boolean, isPast: Boolean, distance: Int,
+    progress: Float, onTap: () -> Unit) {
+    val scale by animateFloatAsState(when { isActive -> 1f; distance == 1 -> .97f; else -> .94f },
+        spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow), label = "lyrScale")
+    val words = remember(text) { text.split(Regex("\\s+")).filter { it.isNotBlank() } }
+    // Syllable-weighted word timing: vowel clusters + Devanagari matras,
+    // sweep covers ~90% of the line span, last word holds longer.
+    val starts = remember(text) {
+        fun weight(w: String): Float {
+            val vowels = Regex("[aeiouAEIOU]+").findAll(w).count()
+            val matras = w.count { it in '\u093E'..'\u094C' || it in '\u0902'..'\u0903' }
+            return maxOf(1, vowels + matras).toFloat() + w.length * 0.06f
+        }
+        val ws = words.mapIndexed { i, w -> weight(w) * if (i == words.lastIndex) 2.2f else 1f }
+        val total = ws.sum().coerceAtLeast(0.01f); var acc = 0f
+        ws.map { val s = acc / total * 0.9f; acc += it; s }
     }
-    LaunchedEffect(active) { if (active >= 0) listState.animateScrollToItem(maxOf(0, active - 2)) }
-    when {
-        lines == null -> Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) }
-        lines!!.isEmpty() -> Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Text("Lyrics are not available for this song.", color = Muted) }
-        else -> LazyColumn(state = listState, modifier = modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(vertical = 120.dp)) {
-            itemsIndexed(lines!!) { i, line ->
-                Text(line.text, fontSize = if (i == active) 30.sp else 26.sp,
-                    fontWeight = FontWeight.Black, lineHeight = 36.sp,
-                    color = if (i == active) Color.White else Color.White.copy(alpha = if (i < active) .32f else .5f),
-                    modifier = Modifier.fillMaxWidth().clickable { if (line.timeMs >= 0) onSeek(line.timeMs) }
-                        .padding(vertical = 10.dp))
+    val annotated = buildAnnotatedString {
+        words.forEachIndexed { wi, word ->
+            val start = starts.getOrElse(wi) { 0f }
+            val end = starts.getOrElse(wi + 1) { 0.9f }
+            val color = when {
+                !isActive -> Color.White.copy(alpha = when { isPast -> .30f; distance == 1 -> .55f; else -> .38f })
+                progress >= end -> Color.White
+                progress >= start -> Color.White // current word: pure bright + glow below
+                else -> Color.White.copy(alpha = .45f)
             }
+            val glow = isActive && progress >= start && progress < end
+            withStyle(SpanStyle(color = color,
+                shadow = if (glow) Shadow(Accent.copy(alpha = .9f), Offset(0f, 0f), 28f) else null)) {
+                append(word)
+            }
+            if (wi < words.lastIndex) append(" ")
         }
     }
+    Text(annotated, fontSize = 30.sp, fontWeight = FontWeight.Black, lineHeight = 38.sp,
+        modifier = Modifier.fillMaxWidth()
+            .graphicsLayer(scaleX = scale, scaleY = scale, transformOrigin = TransformOrigin(0f, .5f))
+            .then(if (!isActive && distance >= 3) Modifier.blur(1.2.dp) else Modifier)
+            .clickable { onTap() }
+            .padding(vertical = 11.dp))
+}
+
+@Composable fun MaintenanceScreen() {
+    Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center) {
+        Icon(Icons.Default.Build, null, tint = Accent, modifier = Modifier.size(56.dp))
+        Spacer(Modifier.height(18.dp))
+        Text("VIBEIFY is taking a short break", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
+        Text("We will be back soon. Please try again later.", color = Muted)
+    }
+}
+
+@Composable fun AuthDialog(onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    var email by remember { mutableStateOf("") }
+    var pass by remember { mutableStateOf("") }
+    var signUp by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    fun done(msg: String?) { busy = false; if (msg == null) onClose() else error = msg }
+    AlertDialog(onDismissRequest = onClose,
+        title = { Text(if (signUp) "Create your account" else "Welcome back") },
+        text = { Column {
+            Text("Sync liked songs, playlists and recently played across devices.", fontSize = 13.sp)
+            Spacer(Modifier.height(14.dp))
+            OutlinedTextField(email, { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(pass, { pass = it }, label = { Text("Password") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+            error?.let { Spacer(Modifier.height(8.dp)); Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+            if (busy) { Spacer(Modifier.height(12.dp)); CircularProgressIndicator(color = Cobalt) }
+        } },
+        confirmButton = { Column(horizontalAlignment = Alignment.End) {
+            Button(enabled = !busy && email.isNotBlank() && pass.length >= 6,
+                onClick = { busy = true; error = null
+                    if (signUp) Cloud.signUpEmail(email, pass, ::done) else Cloud.signInEmail(email, pass, ::done) },
+                colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) {
+                Text(if (signUp) "Create account" else "Log in") }
+            OutlinedButton(enabled = !busy, onClick = { busy = true; error = null
+                Cloud.signInGoogle(ctx as Activity, ::done) }) { Text("Continue with Google") }
+            Row {
+                TextButton(onClick = { signUp = !signUp }) { Text(if (signUp) "Log in instead" else "Create account") }
+                if (!signUp) TextButton(enabled = email.isNotBlank(), onClick = { busy = true; Cloud.reset(email) {
+                    busy = false; error = it ?: "Password reset email sent." } }) { Text("Forgot password") }
+            }
+        } },
+        dismissButton = { TextButton(onClick = onClose) { Text("Close") } })
 }

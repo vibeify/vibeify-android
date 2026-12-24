@@ -23,7 +23,12 @@ interface SaavnApi {
     @GET("api/stream") suspend fun stream(@Query("id") id: String): StreamResponse
 }
 interface LrcApi {
-    @GET("api/get") suspend fun get(@Query("artist_name") artist: String, @Query("track_name") track: String): LrcResponse
+    @GET("api/get-cached") suspend fun getCached(@Query("artist_name") artist: String, @Query("track_name") track: String,
+        @Query("duration") duration: Int?): LrcResponse
+    @GET("api/get") suspend fun get(@Query("artist_name") artist: String, @Query("track_name") track: String,
+        @Query("duration") duration: Int?): LrcResponse
+    @GET("api/search") suspend fun search(@Query("artist_name") artist: String?,
+        @Query("track_name") track: String?, @Query("q") q: String?): List<LrcResponse>
 }
 interface OvhApi {
     @GET("v1/{artist}/{title}") suspend fun get(@Path("artist") artist: String, @Path("title") title: String): OvhResponse
@@ -45,26 +50,76 @@ object Api {
     } catch (e: Exception) { emptyList() }; if (r.isNotEmpty()) return r }; return emptyList() }
 
     data class Line(val timeMs: Long, val text: String)
-    suspend fun lyrics(track: Track): List<Line> {
-        val cleanTitle = track.title.substringBefore("(").trim()
-        val artist = track.artist.substringBefore(",").trim()
-        try {
-            val r = lrc.get(artist, cleanTitle)
-            r.syncedLyrics?.let { s ->
-                val lines = s.lines().mapNotNull { l ->
-                    val m = Regex("""\[(\d+):(\d+)[.:](\d+)]\s*(.*)""").find(l) ?: return@mapNotNull null
-                    val t = m.groupValues[1].toLong() * 60000 + m.groupValues[2].toLong() * 1000 +
-                        m.groupValues[3].padEnd(3, '0').take(3).toLong()
-                    if (m.groupValues[4].isBlank()) null else Line(t, m.groupValues[4].trim())
-                }
-                if (lines.isNotEmpty()) return lines
-            }
-            r.plainLyrics?.let { p -> return p.lines().filter { it.isNotBlank() }.map { Line(-1, it.trim()) } }
-        } catch (e: Exception) { }
-        try {
-            val o = ovh.get(artist, cleanTitle)
-            o.lyrics?.let { p -> return p.lines().filter { it.isNotBlank() }.map { Line(-1, it.trim()) } }
-        } catch (e: Exception) { }
-        return emptyList()
+    data class LyricsResult(val lines: List<Line> = emptyList(), val synced: Boolean = false,
+        val source: String? = null)
+
+    private fun parseSynced(s: String?): List<Line> {
+        if (s.isNullOrBlank()) return emptyList()
+        return s.lines().mapNotNull { l ->
+            // Handles [mm:ss.xx], [mm:ss.xxx] and multiple stamps per line.
+            val stamps = Regex("""\[(\d+):(\d+)[.:](\d+)]""").findAll(l).toList()
+            if (stamps.isEmpty()) return@mapNotNull null
+            val text = l.replace(Regex("""\[[^]]*]"""), "").trim()
+            if (text.isBlank()) return@mapNotNull null
+            val m = stamps.first()
+            val t = m.groupValues[1].toLong() * 60000 + m.groupValues[2].toLong() * 1000 +
+                m.groupValues[3].padEnd(3, '0').take(3).toLong()
+            Line(t, text)
+        }.sortedBy { it.timeMs }
+    }
+    private fun parsePlain(s: String?): List<Line> =
+        s?.lines()?.map { it.trim() }?.filter { it.isNotBlank() }?.map { Line(-1, it) } ?: emptyList()
+    private fun fromLrc(r: LrcResponse?): LyricsResult? {
+        if (r == null) return null
+        val synced = parseSynced(r.syncedLyrics)
+        if (synced.isNotEmpty()) return LyricsResult(synced, synced = true, source = "LRCLIB")
+        val plain = parsePlain(r.plainLyrics)
+        if (plain.isNotEmpty()) return LyricsResult(plain, synced = false, source = "LRCLIB")
+        return null
+    }
+
+    /** LRCLIB (synced, exact -> search variants) then lyrics.ovh plain fallback. Free, no keys. */
+    suspend fun lyrics(track: Track): LyricsResult {
+        val artist = track.artist.substringBefore(",").substringBefore("&").trim()
+        val rawTitle = track.title.trim()
+        val cleanTitle = rawTitle.substringBefore("(").substringBefore("[").substringBefore(" - ")
+            .replace(Regex("(?i)\\b(feat\\.?|ft\\.?|official.*|lyrical.*|full song.*)$"), "").trim()
+        val titles = listOf(cleanTitle, rawTitle.substringBefore("(").trim(), rawTitle).distinct().filter { it.isNotBlank() }
+        val dur = track.duration.takeIf { it > 0 }
+        // 1) Exact signature (cached first, then live), every title variant.
+        for (title in titles) {
+            try { fromLrc(lrc.getCached(artist, title, dur))?.let { if (it.synced) return it } } catch (e: Exception) { }
+            try { fromLrc(lrc.get(artist, title, dur))?.let { if (it.synced) return it } } catch (e: Exception) { }
+        }
+        // 2) Structured + free-text search; prefer synced, closest duration.
+        val searches: List<suspend () -> List<LrcResponse>> = listOf(
+            { lrc.search(artist, cleanTitle, null) },
+            { lrc.search(null, cleanTitle, null) },
+            { lrc.search(null, null, "$artist $cleanTitle") },
+            { lrc.search(null, null, cleanTitle) }
+        )
+        var plainFallback: LyricsResult? = null
+        for (search in searches) {
+            try {
+                val results = search()
+                val best = results.mapNotNull { r -> fromLrc(r)?.let { it to r } }
+                    .sortedWith(compareByDescending<Pair<LyricsResult, LrcResponse>> { it.first.synced })
+                best.firstOrNull { it.first.synced }?.let { return it.first }
+                if (plainFallback == null) plainFallback = best.firstOrNull()?.first
+            } catch (e: Exception) { }
+        }
+        // 3) Exact plain from step 1 variants.
+        for (title in titles) {
+            try { fromLrc(lrc.getCached(artist, title, dur))?.let { return it } } catch (e: Exception) { }
+        }
+        if (plainFallback != null) return plainFallback
+        // 4) lyrics.ovh plain fallback (direct, title variants).
+        for (title in titles) {
+            try {
+                val plain = parsePlain(ovh.get(artist, title).lyrics)
+                if (plain.isNotEmpty()) return LyricsResult(plain, synced = false, source = "lyrics.ovh")
+            } catch (e: Exception) { }
+        }
+        return LyricsResult()
     }
 }
