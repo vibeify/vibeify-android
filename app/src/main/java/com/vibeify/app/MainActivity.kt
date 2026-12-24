@@ -23,8 +23,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
-import androidx.compose.ui.graphics.*; import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.*
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -86,7 +91,7 @@ class PlayerState(val ctx: Context) {
                     duration = c.duration.coerceAtLeast(0)
                 }
             })
-            scope.launch { while (true) { position = c.currentPosition; if (c.duration > 0) duration = c.duration; if (sleepAt in 1..System.currentTimeMillis()) { c.pause(); sleepAt = 0 }; delay(250) } }
+            scope.launch { while (true) { position = c.currentPosition; if (c.duration > 0) duration = c.duration; if (sleepAt in 1..System.currentTimeMillis()) { c.pause(); sleepAt = 0 }; delay(500) } }
         }, MoreExecutors.directExecutor())
     }
     fun play(list: List<Track>, i: Int) { queue = list; index = i; startCurrent() }
@@ -101,7 +106,8 @@ class PlayerState(val ctx: Context) {
             // when the stream URL changes between plays.
             val item = MediaItem.Builder().setUri(url).setMediaId(t.id).setCustomCacheKey(t.id)
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist)
-                    .setArtworkUri(Uri.parse(t.art)).build()).build()
+                    .setAlbumTitle("VIBEIFY").setArtworkUri(Uri.parse(t.art))
+                    .setIsPlayable(true).build()).build()
             c.setMediaItem(item); c.prepare(); c.play(); onTrackStarted?.invoke(t)
         }
     }
@@ -200,7 +206,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             val v = withContext(Dispatchers.IO) { Api.version.get() }
             val prefs = ctx.getSharedPreferences("vibeify", 0)
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            if (v.versionCode > 7 && prefs.getString("updatePopupDate", "") != today) {
+            if (v.versionCode > 8 && prefs.getString("updatePopupDate", "") != today) {
                 prefs.edit().putString("updatePopupDate", today).apply(); update = v
             }
         } catch (e: Exception) { }
@@ -253,8 +259,8 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 
 @Composable fun Header() {
     Row(Modifier.fillMaxWidth().padding(20.dp, 18.dp, 20.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(Cobalt), contentAlignment = Alignment.Center) {
-            Icon(Icons.Default.MusicNote, null, tint = Color.White) }
+        Image(painterResource(R.drawable.logo), "VIBEIFY logo",
+            Modifier.size(42.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
         Spacer(Modifier.width(12.dp))
         Column { Text("VIBEIFY", color = Color.White, fontWeight = FontWeight.Black, fontSize = 20.sp)
             Text("FEEL THE MUSIC", color = Accent, fontSize = 10.sp, fontWeight = FontWeight.Bold) }
@@ -342,7 +348,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 
 @Composable fun TrackRow(tracks: List<Track>, player: PlayerState) {
     LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        itemsIndexed(tracks) { i, t ->
+        itemsIndexed(tracks, key = { _, t -> t.id }) { i, t ->
             Column(Modifier.width(150.dp).clickable { player.play(tracks, i) }) {
                 AsyncImage(t.art, null, Modifier.size(150.dp).clip(RoundedCornerShape(18.dp)), contentScale = ContentScale.Crop)
                 Spacer(Modifier.height(8.dp))
@@ -355,7 +361,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 
 @Composable fun TrackList(tracks: List<Track>, player: PlayerState) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
-        itemsIndexed(tracks) { i, t ->
+        itemsIndexed(tracks, key = { _, t -> t.id }) { i, t ->
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
                 .background(if (player.current?.id == t.id) Cobalt.copy(alpha = .35f) else Color.Transparent)
                 .clickable { player.play(tracks, i) }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -490,6 +496,10 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     val t = player.current ?: return
     Box(Modifier.padding(12.dp, 6.dp).fillMaxWidth().clip(RoundedCornerShape(20.dp))
         .background(Brush.horizontalGradient(listOf(Cobalt, Color(0xFF1E2A4A))))
+        .pointerInput(t.id) { var drag = 0f
+            detectHorizontalDragGestures(onDragEnd = {
+                if (drag < -90) player.next() else if (drag > 90) player.prev(); drag = 0f
+            }) { _, amount -> drag += amount } }
         .clickable { onOpen() }.padding(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             AsyncImage(t.art, null, Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
@@ -521,11 +531,13 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     var showAdd by remember { mutableStateOf(false) }
     val artScale by animateFloatAsState(if (player.playing) 1f else .94f, tween(450), label="art")
     Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
-        AsyncImage(t.art, null, Modifier.fillMaxSize().blur(60.dp), contentScale = ContentScale.Crop)
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Black.copy(.45f), Bg))))
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+            listOf(Cobalt.copy(alpha = .55f), Color(0xFF10182E), Bg))))
         Column(Modifier.fillMaxSize().padding(24.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) { Icon(Icons.Default.KeyboardArrowDown, "Close", tint = Color.White) }
+                Image(painterResource(R.drawable.logo), "VIBEIFY logo", Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)), contentScale = ContentScale.Crop)
+                Spacer(Modifier.width(10.dp))
                 Text("NOW PLAYING", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 IconButton(onClick = { showLyrics = !showLyrics }) {
                     Icon(Icons.Default.Lyrics, "Lyrics", tint = if (showLyrics) Accent else Color.White) }
@@ -534,8 +546,25 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 LyricsView(t, player.position, player.playing, Modifier.weight(1f)) { player.seek(it) }
             } else {
                 Spacer(Modifier.height(16.dp))
-                AsyncImage(t.art, null, Modifier.fillMaxWidth().aspectRatio(1f).graphicsLayer(scaleX=artScale,scaleY=artScale).clip(RoundedCornerShape(28.dp))
-                    .shadow(24.dp, RoundedCornerShape(28.dp)), contentScale = ContentScale.Crop)
+                AnimatedContent(t, transitionSpec = {
+                    (fadeIn(tween(280)) + slideInHorizontally(tween(280)) { it / 3 }) togetherWith
+                    (fadeOut(tween(180)) + slideOutHorizontally(tween(280)) { -it / 3 })
+                }, label = "poster") { track ->
+                    AsyncImage(track.art, track.title,
+                        Modifier.fillMaxWidth().aspectRatio(1f)
+                            .graphicsLayer(scaleX = artScale, scaleY = artScale)
+                            .clip(RoundedCornerShape(28.dp))
+                            .shadow(24.dp, RoundedCornerShape(28.dp))
+                            .pointerInput(track.id) { var drag = 0f
+                                detectHorizontalDragGestures(onDragEnd = {
+                                    if (drag < -90) player.next() else if (drag > 90) player.prev(); drag = 0f
+                                }) { _, amount -> drag += amount } }
+                            .semantics { contentDescription = "Album artwork. Swipe left for next song, right for previous." },
+                        contentScale = ContentScale.Crop)
+                }
+                Spacer(Modifier.height(10.dp))
+                Text("Swipe artwork to change song", color = Muted.copy(alpha = .75f), fontSize = 12.sp,
+                    modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                 Spacer(Modifier.height(24.dp))
                 Text(t.title, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Black, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(t.artist, color = Muted, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -553,19 +582,21 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { player.shuffle = !player.shuffle }) {
                     Icon(Icons.Default.Shuffle, "Shuffle", tint = if (player.shuffle) Accent else Color.White) }
-                IconButton(onClick = { player.prev() }) { Icon(Icons.Default.SkipPrevious, "Previous", tint = Color.White, modifier = Modifier.size(40.dp)) }
+                IconButton(onClick = { player.prev() }, modifier = Modifier.size(56.dp)) { Icon(Icons.Default.SkipPrevious, "Previous", tint = Color.White, modifier = Modifier.size(40.dp)) }
                 Box(Modifier.size(72.dp).clip(CircleShape).background(Color.White).clickable { player.toggle() },
                     contentAlignment = Alignment.Center) {
                     if (player.loading) CircularProgressIndicator(color = Cobalt)
                     else Icon(if (player.playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Play", tint = Bg, modifier = Modifier.size(40.dp))
                 }
-                IconButton(onClick = { player.next() }) { Icon(Icons.Default.SkipNext, "Next", tint = Color.White, modifier = Modifier.size(40.dp)) }
+                IconButton(onClick = { player.next() }, modifier = Modifier.size(56.dp)) { Icon(Icons.Default.SkipNext, "Next", tint = Color.White, modifier = Modifier.size(40.dp)) }
                 IconButton(onClick = { player.repeat = (player.repeat + 1) % 3 }) {
                     Icon(if (player.repeat == 2) Icons.Default.RepeatOne else Icons.Default.Repeat, "Repeat",
                         tint = if (player.repeat > 0) Accent else Color.White) }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                IconButton(onClick = { onLike(t) }) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+                .background(Color.White.copy(alpha = .08f)).padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly) {
+                IconButton(onClick = { onLike(t) }, modifier = Modifier.size(48.dp)) {
                     Icon(if (liked.any { it.id == t.id }) Icons.Default.Favorite else Icons.Default.FavoriteBorder, "Like", tint = Color.White) }
                 IconButton(onClick = { showQueue = true }) { Icon(Icons.Default.QueueMusic, "Queue", tint = Color.White) }
                 IconButton(onClick = { showAdd = true }) { Icon(Icons.Default.PlaylistAdd, "Add to playlist", tint = Color.White) }
@@ -627,17 +658,26 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress }.collect { if (it) userScrollAt = System.currentTimeMillis() }
     }
-    LaunchedEffect(active) {
+    LaunchedEffect(active, lines.size) {
         if (active >= 0 && System.currentTimeMillis() - userScrollAt > 4000) {
-            val viewport = listState.layoutInfo.viewportSize.height
-            // Centre the active line (~44% down, Apple Music style).
-            listState.animateScrollToItem(active, scrollOffset = -(viewport * 0.44f).toInt() + 70)
+            // Keep the active (flashing) line locked to the middle: offset by
+            // half the viewport minus half the line's measured height. The old
+            // fixed +70px pushed wrapped lines below centre as they grew.
+            val info = listState.layoutInfo
+            val viewport = info.viewportSize.height
+            val itemH = info.visibleItemsInfo.firstOrNull { it.index == active }?.size ?: 120
+            val target = -(viewport / 2 - itemH / 2)
+            // Snap if far (seek / new song), smooth-scroll if close.
+            val cur = info.visibleItemsInfo.firstOrNull { it.index == active }?.offset
+            if (cur == null || kotlin.math.abs(cur - (viewport / 2 - itemH / 2)) > viewport)
+                listState.scrollToItem(active, target)
+            else listState.animateScrollToItem(active, target)
         }
     }
     Box(modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))) {
-        AsyncImage(track.art, null, Modifier.matchParentSize().blur(70.dp), contentScale = ContentScale.Crop)
+        AsyncImage(track.art, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop, alpha = .28f)
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-            listOf(Cobalt.copy(alpha = .35f), Color.Black.copy(alpha = .72f), Bg.copy(alpha = .92f)))))
+            listOf(Cobalt.copy(alpha = .45f), Color.Black.copy(alpha = .78f), Bg.copy(alpha = .95f)))))
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().padding(18.dp, 12.dp, 18.dp, 0.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Lyrics", color = Color.White, fontWeight = FontWeight.Black, fontSize = 18.sp,
@@ -658,7 +698,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 lines.isEmpty() -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                     Text("Lyrics are not available for this song.", color = Muted) }
                 else -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(22.dp, 140.dp, 22.dp, 180.dp)) {
+                    contentPadding = PaddingValues(22.dp, 260.dp, 22.dp, 260.dp)) {
                     itemsIndexed(lines) { i, line ->
                         val dist = if (active < 0) 1 else kotlin.math.abs(i - active)
                         val nextTime = lines.getOrNull(i + 1)?.timeMs
@@ -718,7 +758,6 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     Text(annotated, fontSize = 30.sp, fontWeight = FontWeight.Black, lineHeight = 38.sp,
         modifier = Modifier.fillMaxWidth()
             .graphicsLayer(scaleX = scale, scaleY = scale, transformOrigin = TransformOrigin(0f, .5f))
-            .then(if (!isActive && distance >= 3) Modifier.blur(1.2.dp) else Modifier)
             .clickable { onTap() }
             .padding(vertical = 11.dp))
 }
@@ -726,7 +765,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 @Composable fun MaintenanceScreen() {
     Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center) {
-        Icon(Icons.Default.Build, null, tint = Accent, modifier = Modifier.size(56.dp))
+        Image(painterResource(R.drawable.logo), "VIBEIFY logo", Modifier.size(76.dp).clip(RoundedCornerShape(20.dp)), contentScale = ContentScale.Crop)
         Spacer(Modifier.height(18.dp))
         Text("VIBEIFY is taking a short break", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
         Text("We will be back soon. Please try again later.", color = Muted)
@@ -742,7 +781,10 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     var error by remember { mutableStateOf<String?>(null) }
     fun done(msg: String?) { busy = false; if (msg == null) onClose() else error = msg }
     AlertDialog(onDismissRequest = onClose,
-        title = { Text(if (signUp) "Create your account" else "Welcome back") },
+        title = { Row(verticalAlignment = Alignment.CenterVertically) {
+            Image(painterResource(R.drawable.logo), "VIBEIFY logo", Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Crop)
+            Spacer(Modifier.width(12.dp))
+            Text(if (signUp) "Create your account" else "Welcome back") } },
         text = { Column {
             Text("Sync liked songs, playlists and recently played across devices.", fontSize = 13.sp)
             Spacer(Modifier.height(14.dp))
@@ -757,10 +799,13 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             Button(enabled = !busy && email.isNotBlank() && pass.length >= 6,
                 onClick = { busy = true; error = null
                     if (signUp) Cloud.signUpEmail(email, pass, ::done) else Cloud.signInEmail(email, pass, ::done) },
-                colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) {
-                Text(if (signUp) "Create account" else "Log in") }
-            OutlinedButton(enabled = !busy, onClick = { busy = true; error = null
-                Cloud.signInGoogle(ctx as Activity, ::done) }) { Text("Continue with Google") }
+                modifier = Modifier.fillMaxWidth().height(50.dp), colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) {
+                Text(if (signUp) "Create account" else "Log in", fontWeight = FontWeight.Bold) }
+            OutlinedButton(enabled = !busy, modifier = Modifier.fillMaxWidth().height(50.dp),
+                onClick = { busy = true; error = null
+                Cloud.signInGoogle(ctx as Activity, ::done) }) {
+                Text("G  ", fontWeight = FontWeight.Black, color = Cobalt, fontSize = 18.sp)
+                Text("Continue with Google", fontWeight = FontWeight.Bold) }
             Row {
                 TextButton(onClick = { signUp = !signUp }) { Text(if (signUp) "Log in instead" else "Create account") }
                 if (!signUp) TextButton(enabled = email.isNotBlank(), onClick = { busy = true; Cloud.reset(email) {

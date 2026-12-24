@@ -7,7 +7,17 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.OAuthProvider
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import com.google.firebase.database.*
 
 data class Playlist(val id: String = "", val name: String = "", val description: String = "",
@@ -69,15 +79,53 @@ object Cloud {
     fun reset(email: String, done: (String?) -> Unit) =
         auth.sendPasswordResetEmail(email.trim())
             .addOnSuccessListener { done(null) }.addOnFailureListener { done(it.message ?: "Reset failed.") }
+    // Web OAuth client ID from Firebase Console > Project settings > Your apps
+    // (register Android app com.vibeify.app with the signing SHA-1 first; the
+    // console then shows the Web client ID). Paste it here to enable native
+    // Credential Manager Google sign-in. Until then the Firebase web-provider
+    // flow below is used as fallback.
+    private const val WEB_CLIENT_ID = ""
+
     fun signInGoogle(activity: Activity, done: (String?) -> Unit) {
+        if (WEB_CLIENT_ID.isBlank()) { signInGoogleWeb(activity, done); return }
+        CoroutineScope(Dispatchers.Main).launch {
+            try {
+                val option = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(WEB_CLIENT_ID)
+                    .setAutoSelectEnabled(false).build()
+                val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
+                val result = CredentialManager.create(activity).getCredential(activity, request)
+                val cred = result.credential
+                if (cred is CustomCredential && cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                    val idToken = GoogleIdTokenCredential.createFrom(cred.data).idToken
+                    auth.signInWithCredential(GoogleAuthProvider.getCredential(idToken, null))
+                        .addOnSuccessListener { done(null) }
+                        .addOnFailureListener { done(friendly(it)) }
+                } else done("Google sign in was not completed. Please try again.")
+            } catch (e: GetCredentialCancellationException) {
+                done("Google sign in was cancelled.")
+            } catch (e: Exception) {
+                // No Google account / Play services issue: fall back to web flow.
+                signInGoogleWeb(activity, done)
+            }
+        }
+    }
+    private fun friendly(e: Exception): String = when {
+        e.message?.contains("network", true) == true -> "No internet connection. Please check and try again."
+        e.message?.contains("password", true) == true -> "Incorrect email or password."
+        else -> e.message ?: "Sign in failed. Please try again."
+    }
+    private fun signInGoogleWeb(activity: Activity, done: (String?) -> Unit) {
         val provider = OAuthProvider.newBuilder("google.com")
+            .setScopes(listOf("email", "profile"))
             .addCustomParameter("prompt", "select_account").build()
         val pending = auth.pendingAuthResult
         if (pending != null) pending.addOnSuccessListener { done(null) }
-            .addOnFailureListener { done(it.message ?: "Google sign in failed.") }
+            .addOnFailureListener { done(friendly(it)) }
         else auth.startActivityForSignInWithProvider(activity, provider)
             .addOnSuccessListener { done(null) }
-            .addOnFailureListener { done(it.message ?: "Google sign in failed.") }
+            .addOnFailureListener { done(friendly(it)) }
     }
     fun signOut() = auth.signOut()
 

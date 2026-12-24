@@ -14,6 +14,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.common.Player
+import androidx.media3.session.MediaSession.ConnectionResult
 import java.io.File
 
 class PlaybackService : MediaSessionService() {
@@ -39,10 +41,21 @@ class PlaybackService : MediaSessionService() {
                 DefaultMediaSourceFactory(this).setDataSourceFactory(cacheDataSourceFactory)
             )
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
-            .setHandleAudioBecomingNoisy(true).build()
+            .setHandleAudioBecomingNoisy(true).setWakeMode(androidx.media3.common.C.WAKE_MODE_NETWORK).build()
         val intent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        session = MediaSession.Builder(this, player).setSessionActivity(intent).build()
+        session = MediaSession.Builder(this, player).setSessionActivity(intent)
+            .setCallback(object : MediaSession.Callback {
+                override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): ConnectionResult {
+                    val commands = ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon().build()
+                    val playerCommands = Player.Commands.Builder().addAllCommands().build()
+                    return ConnectionResult.AcceptedResultBuilder(session)
+                        .setAvailableSessionCommands(commands)
+                        .setAvailablePlayerCommands(playerCommands).build()
+                }
+            }).build()
+        // Lock screen / Bluetooth / notification controls come from the
+        // MediaSession + default MediaNotification.Provider automatically.
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
