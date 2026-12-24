@@ -13,14 +13,8 @@ android {
         versionCode = 6
         versionName = "4.1"
     }
-    signingConfigs {
-        create("release") {
-            storeFile = file(System.getProperty("user.home") + "/.android/debug.keystore")
-            storePassword = "android"; keyAlias = "vibeify"; keyPassword = "android"
-        }
-    }
     buildTypes {
-        release { isMinifyEnabled = true; isShrinkResources = true; signingConfig = signingConfigs.getByName("release")
+        release { isMinifyEnabled = true; isShrinkResources = true; signingConfig = signingConfigs.getByName("debug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
