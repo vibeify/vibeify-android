@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources><style name="Theme.Vibeify" parent="android:Theme.Material.NoActionBar"><item name="android:windowBackground">#171817</item><item name="android:statusBarColor">#171817</item><item name="android:navigationBarColor">#171817</item></style></resources>
