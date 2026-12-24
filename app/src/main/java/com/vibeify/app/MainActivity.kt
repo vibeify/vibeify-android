@@ -121,7 +121,7 @@ class PlayerState(val ctx: Context) {
     }
     fun playAt(i: Int) { if (i in queue.indices) { index = i; startCurrent() } }
     fun removeAt(i: Int) { if (i in queue.indices && i != index) { queue = queue.filterIndexed { j,_ -> j != i }; if (i < index) index-- } }
-    fun setQuality(q: String) { quality = q; ctx.getSharedPreferences("vibeify",0).edit().putString("quality",q).apply() }
+    fun updateQuality(q: String) { quality = q; ctx.getSharedPreferences("vibeify",0).edit().putString("quality",q).apply() }
     fun download(t: Track) {
         if (!Cloud.canDownload) return
         scope.launch {
@@ -589,8 +589,8 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         confirmButton={ TextButton(onClick={showSleep=false}){Text("Close")} })
     if (showQuality) AlertDialog(onDismissRequest={showQuality=false},title={Text("Audio quality")},
         text={ Column{ listOf("Normal 96 kbps" to "Normal","Medium 160 kbps" to "Medium","High 320 kbps" to "High").forEach{ (label,value) ->
-            Row(Modifier.fillMaxWidth().clickable{player.setQuality(value);showQuality=false}.padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically){
-                RadioButton(player.quality==value,{player.setQuality(value);showQuality=false}); Text(label) } }
+            Row(Modifier.fillMaxWidth().clickable{player.updateQuality(value);showQuality=false}.padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically){
+                RadioButton(player.quality==value,{player.updateQuality(value);showQuality=false}); Text(label) } }
             Text("Best available stream is used when a lower quality is not offered.",fontSize=12.sp) } },
         confirmButton={ TextButton(onClick={showQuality=false}){Text("Done")} })
     if (showAdd) AlertDialog(onDismissRequest={showAdd=false},title={Text("Add to playlist")},
