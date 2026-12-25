@@ -11,7 +11,7 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
 
-typealias Offset = androidx.compose.ui.geometry.Offset
+// Offset is imported in MainActivity
 
 object Diagnostics {
   fun event(name: String) { try { Log.i("VIBEIFY", name) } catch (e: Exception) { } }
@@ -20,7 +20,7 @@ object Diagnostics {
 fun VersionInfo.safe(): VersionInfo = VersionInfo(
   versionCode = versionCode ?: 0,
   versionName = versionName.orEmpty(),
-  appVersion = appVersion.orEmpty(),
+  
   changelog = changelog.orEmpty(),
   apkUrl = apkUrl.orEmpty()
 )
