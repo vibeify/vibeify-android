@@ -45,6 +45,7 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import coil.compose.AsyncImage
+import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -64,7 +65,9 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-class PlayerState(val ctx: Context) {
+class PlayerState(context: Context) {
+    // applicationContext only: holding the Activity leaked it on rotation.
+    val ctx: Context = context.applicationContext
     var controller by mutableStateOf<MediaController?>(null)
     var queue by mutableStateOf<List<Track>>(emptyList())
     var index by mutableIntStateOf(-1)
@@ -72,8 +75,14 @@ class PlayerState(val ctx: Context) {
     var position by mutableLongStateOf(0L)
     var duration by mutableLongStateOf(0L)
     var loading by mutableStateOf(false)
-    var shuffle by mutableStateOf(false)
-    var repeat by mutableIntStateOf(0) // 0 off, 1 all, 2 one
+    private var shuffleState by mutableStateOf(false)
+    var shuffle: Boolean
+        get() = shuffleState
+        set(v) { shuffleState = v; if (v) clearPreloaded() else preloadNext(generation) }
+    private var repeatState by mutableIntStateOf(0) // 0 off, 1 all, 2 one
+    var repeat: Int
+        get() = repeatState
+        set(v) { repeatState = v; if (v == 2) clearPreloaded() else preloadNext(generation) }
     var sleepAt by mutableLongStateOf(0L)
     var quality by mutableStateOf(ctx.getSharedPreferences("vibeify",0).getString("quality","High") ?: "High")
     var error by mutableStateOf<String?>(null)
@@ -81,14 +90,21 @@ class PlayerState(val ctx: Context) {
     private var generation = 0
     private var consecutiveFailures = 0
     private var connecting = false
+    private var released = false
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    // Index of the next track already appended to the MediaSession queue
+    // (current + next window), or null when only the current track is loaded.
+    private var preloadedIndex: Int? = null
+    private var preloadToken = 0
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val current: Track? get() = queue.getOrNull(index)
 
     fun connect() {
-        if (controller != null || connecting) return
+        if (released || controller != null || connecting) return
         connecting = true
         val token = SessionToken(ctx, ComponentName(ctx, PlaybackService::class.java))
         val future = MediaController.Builder(ctx, token).buildAsync()
+        controllerFuture = future
         future.addListener({
             // future.get() throws if the service connection failed; never let
             // that crash the app - show a message and allow a later retry.
@@ -103,6 +119,8 @@ class PlayerState(val ctx: Context) {
                         if (s == Player.STATE_ENDED) next(auto = true)
                         if (c.duration > 0) duration = c.duration
                     }
+                    override fun onMediaItemTransition(item: MediaItem?, reason: Int) =
+                        onTransitionTo(item, reason)
                     override fun onPlayerError(e: PlaybackException) {
                         // A bad stream/decoder must skip, not crash or hang.
                         loading = false; playing = false
@@ -117,6 +135,75 @@ class PlayerState(val ctx: Context) {
                 } catch (e: Exception) { }; delay(500) } }
             }
         }, MoreExecutors.directExecutor())
+    }
+    /** Disconnect this controller and stop the poller. Playback in the
+     *  service is not stopped; a fresh PlayerState reconnects to it. */
+    fun release() {
+        if (released) return; released = true; generation++; preloadToken++
+        try { controllerFuture?.let { MediaController.releaseFuture(it) } } catch (e: Exception) { }
+        controllerFuture = null; controller = null; scope.cancel()
+    }
+    private fun mediaItem(t: Track, url: String): MediaItem {
+        // Custom cache key = track id, so the on-phone song cache hits even
+        // when the stream URL changes between plays. Blank artwork is
+        // omitted entirely (no empty Uri in metadata/notification).
+        val meta = MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist)
+            .setAlbumTitle("VIBEIFY").setIsPlayable(true)
+        if (t.art.isNotBlank()) meta.setArtworkUri(Uri.parse(t.art))
+        return MediaItem.Builder().setUri(url).setMediaId(t.id)
+            .setCustomCacheKey(t.id).setMediaMetadata(meta.build()).build()
+    }
+    // Next track that can be queued in the service ahead of time. Shuffle
+    // (random pick) and repeat-one keep the old UI-driven advance instead.
+    private fun nextIndexAfter(i: Int): Int? = when {
+        i < 0 || shuffle || repeat == 2 -> null
+        i + 1 < queue.size -> i + 1
+        repeat == 1 && queue.isNotEmpty() -> 0
+        else -> null
+    }
+    private fun clearPreloaded() {
+        preloadedIndex = null; preloadToken++ // invalidate any in-flight preload
+        try { controller?.let { if (it.mediaItemCount > 1) it.removeMediaItem(1) } }
+        catch (e: Exception) { }
+    }
+    /** Append the next track to the session queue so notification/Bluetooth
+     *  next works and autoplay survives the Activity. Any failure simply
+     *  leaves the old single-item behaviour (UI advance on STATE_ENDED). */
+    private fun preloadNext(gen: Int) {
+        val c = controller ?: return
+        if (released || c.playbackState == Player.STATE_ENDED) return
+        val ni = nextIndexAfter(index) ?: return
+        if (preloadedIndex == ni) return
+        val t = queue.getOrNull(ni) ?: return
+        val token = preloadToken
+        scope.launch {
+            val url = withContext(Dispatchers.IO) {
+                try { Api.saavn.stream(t.id).url } catch (e: Exception) { null } }
+            if (gen != generation || token != preloadToken || released) return@launch
+            if (url.isNullOrBlank() || !(url.startsWith("http://") || url.startsWith("https://")))
+                return@launch
+            try {
+                if (controller === c && c.mediaItemCount == 1 &&
+                    c.currentMediaItem?.mediaId == current?.id &&
+                    nextIndexAfter(index) == ni) {
+                    c.addMediaItem(mediaItem(t, url)); preloadedIndex = ni
+                }
+            } catch (e: Exception) { }
+        }
+    }
+    // The service moved to the preloaded next track (autoplay, notification
+    // or Bluetooth next): sync UI state and queue the following track.
+    private fun onTransitionTo(item: MediaItem?, reason: Int) {
+        if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
+            reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) return
+        val ni = preloadedIndex ?: return
+        val t = queue.getOrNull(ni) ?: return
+        if (item?.mediaId != t.id) return
+        preloadedIndex = null; index = ni; loading = false
+        error = null; consecutiveFailures = 0
+        val gen = ++generation
+        try { onTrackStarted?.invoke(t) } catch (e: Exception) { }
+        preloadNext(gen)
     }
     fun play(list: List<Track>, i: Int) {
         if (list.isEmpty() || i !in list.indices) return
@@ -145,16 +232,10 @@ class PlayerState(val ctx: Context) {
                 return@launch
             }
             try {
-                // Custom cache key = track id, so the on-phone song cache hits
-                // even when the stream URL changes between plays. Blank artwork
-                // is omitted entirely (no empty Uri in metadata/notification).
-                val meta = MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist)
-                    .setAlbumTitle("VIBEIFY").setIsPlayable(true)
-                if (t.art.isNotBlank()) meta.setArtworkUri(Uri.parse(t.art))
-                val item = MediaItem.Builder().setUri(url).setMediaId(t.id)
-                    .setCustomCacheKey(t.id).setMediaMetadata(meta.build()).build()
-                c.setMediaItem(item); c.prepare(); c.play()
+                clearPreloaded()
+                c.setMediaItem(mediaItem(t, url)); c.prepare(); c.play()
                 try { onTrackStarted?.invoke(t) } catch (e: Exception) { }
+                preloadNext(gen)
             } catch (e: Exception) {
                 error = "This song could not play. Please try another song."
             }
@@ -163,6 +244,11 @@ class PlayerState(val ctx: Context) {
     fun toggle() { controller?.let { if (it.isPlaying) it.pause() else it.play() } }
     fun next(auto: Boolean = false) {
         if (auto && repeat == 2) { controller?.seekTo(0); controller?.play(); return }
+        val c = controller; val ni = preloadedIndex
+        if (!auto && c != null && ni != null && ni == nextIndexAfter(index) &&
+            c.hasNextMediaItem()) {
+            try { c.seekToNextMediaItem(); c.play(); return } catch (e: Exception) { }
+        }
         advance()
     }
     fun advance() {
@@ -175,7 +261,7 @@ class PlayerState(val ctx: Context) {
         }; startCurrent()
     }
     fun playAt(i: Int) { if (i in queue.indices) { index = i; startCurrent() } }
-    fun removeAt(i: Int) { if (i in queue.indices && i != index) { queue = queue.filterIndexed { j,_ -> j != i }; if (i < index) index-- } }
+    fun removeAt(i: Int) { if (i in queue.indices && i != index) { queue = queue.filterIndexed { j,_ -> j != i }; if (i < index) index--; clearPreloaded(); preloadNext(generation) } }
     fun updateQuality(q: String) { quality = q; ctx.getSharedPreferences("vibeify",0).edit().putString("quality",q).apply() }
     fun download(t: Track) {
         if (!Cloud.canDownload) return
@@ -235,6 +321,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     val ctx = LocalContext.current
     LaunchedEffect(Unit) { Cloud.init(ctx) }
     val player = remember { PlayerState(ctx).also { it.connect() } }
+    DisposableEffect(player) { onDispose { player.release() } }
     var recent by remember { mutableStateOf(loadTracks(ctx, "recent")) }
     var playlists by remember { mutableStateOf(loadPlaylists(ctx)) }
     var showAuth by remember { mutableStateOf(false) }
@@ -257,13 +344,20 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     LaunchedEffect(Unit) {
         delay(1500)
         try {
-            val v = withContext(Dispatchers.IO) { Api.version.get() }
+            val v = withContext(Dispatchers.IO) { Api.version.get().safe() }
             val prefs = ctx.getSharedPreferences("vibeify", 0)
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            if (v.versionCode > 11 && prefs.getString("updatePopupDate", "") != today) {
-                prefs.edit().putString("updatePopupDate", today).apply(); update = v
-            }
+            // The once-a-day date is written only when the popup is
+            // dismissed (see dismissUpdate), never before it is seen.
+            if ((v.versionCode ?: 0) > BuildConfig.VERSION_CODE &&
+                prefs.getString("updatePopupDate", "") != today) update = v
         } catch (e: Exception) { }
+    }
+    fun dismissUpdate() {
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        ctx.getSharedPreferences("vibeify", 0).edit()
+            .putString("updatePopupDate", today).apply()
+        update = null
     }
     fun toggleLike(t: Track) {
         liked = if (liked.any { it.id == t.id }) liked.filter { it.id != t.id } else listOf(t) + liked
@@ -272,7 +366,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f)) {
-                if (Cloud.configLoaded && !Cloud.config.siteEnabled && !Cloud.isAdmin) MaintenanceScreen()
+                if (Cloud.configLoaded && !Cloud.config.siteEnabled && !Cloud.isAdmin) MaintenanceScreen { showAuth = true }
                 else AnimatedContent(tab, transitionSpec = { fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it/8 } togetherWith fadeOut(tween(160)) }, label = "tab") { t ->
                     when (t) {
                         0 -> HomeScreen(player, recent)
@@ -301,16 +395,17 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         }
         if (showAuth) AuthDialog { showAuth = false }
         update?.let { v ->
-            AlertDialog(onDismissRequest = { update = null },
-                title = { Text("New version available • v${v.versionName}") },
-                text = { Text(v.changelog) },
+            AlertDialog(onDismissRequest = { dismissUpdate() },
+                title = { Text("New version available • v${v.versionName.orEmpty()}") },
+                text = { Text(v.changelog.orEmpty()) },
                 confirmButton = { TextButton(onClick = {
                     // Never crash on a blank/malformed update URL or missing browser.
-                    try { if (v.apkUrl.startsWith("https://"))
-                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(v.apkUrl))) }
+                    val apk = v.apkUrl.orEmpty()
+                    try { if (apk.startsWith("https://"))
+                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(apk))) }
                     catch (e: Exception) { }
-                    update = null }) { Text("Update") } },
-                dismissButton = { TextButton(onClick = { update = null }) { Text("Skip") } })
+                    dismissUpdate() }) { Text("Update") } },
+                dismissButton = { TextButton(onClick = { dismissUpdate() }) { Text("Skip") } })
         }
     }
 }
@@ -441,7 +536,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     var results by remember { mutableStateOf<List<Track>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     val ctx = LocalContext.current
-    var history by remember { mutableStateOf((ctx.getSharedPreferences("vibeify",0).getString("searchHistory","") ?: "").split("\n").filter { it.isNotBlank() }) }
+    var history by remember { mutableStateOf(ctx.getSharedPreferences("vibeify",0).(getString("searchHistory","") ?: "").split("\n").filter { it.isNotBlank() }) }
     val scope = rememberCoroutineScope()
     var searchGen by remember { mutableIntStateOf(0) }
     fun go(query: String) { if (query.isBlank()) return; searching = true; val gen = ++searchGen
@@ -684,7 +779,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         text={ Column{ listOf(0,5,10,15,30,45,60).forEach{ m -> TextButton(onClick={ player.sleepAt=if(m==0)0 else System.currentTimeMillis()+m*60000L; showSleep=false }){ Text(if(m==0)"Off" else "$m minutes") } } } },
         confirmButton={ TextButton(onClick={showSleep=false}){Text("Close")} })
     if (showQuality) AlertDialog(onDismissRequest={showQuality=false},title={Text("Audio quality")},
-        text={ Column{ listOf("Normal 96 kbps" to "Normal","Medium 160 kbps" to "Medium","High HD" to "High").forEach{ (label,value) ->
+        text={ Column{ listOf("Normal HD" to "Normal","Medium HD" to "Medium","High HD" to "High").forEach{ (label,value) ->
             Row(Modifier.fillMaxWidth().clickable{player.updateQuality(value);showQuality=false}.padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically){
                 RadioButton(player.quality==value,{player.updateQuality(value);showQuality=false}); Text(label) } }
             Text("Best available stream is used when a lower quality is not offered.",fontSize=12.sp) } },
@@ -821,7 +916,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             }
             val glow = isActive && progress >= start && progress < end
             withStyle(SpanStyle(color = color,
-                shadow = if (glow) Shadow(Accent.copy(alpha = .9f), androidx.compose.ui.geometry.Offset(0f, 0f), 28f) else null)) {
+                shadow = if (glow) Shadow(Accent.copy(alpha = .9f), Offset(0f, 0f), 28f) else null)) {
                 append(word)
             }
             if (wi < words.lastIndex) append(" ")
@@ -834,13 +929,19 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             .padding(vertical = 11.dp))
 }
 
-@Composable fun MaintenanceScreen() {
+@Composable fun MaintenanceScreen(onLogin: () -> Unit = {}) {
     Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center) {
         Image(painterResource(R.drawable.logo), "VIBEIFY logo", Modifier.size(76.dp).clip(RoundedCornerShape(20.dp)), contentScale = ContentScale.Crop)
         Spacer(Modifier.height(18.dp))
         Text("VIBEIFY is taking a short break", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
         Text("We will be back soon. Please try again later.", color = Muted)
+        Spacer(Modifier.height(24.dp))
+        // Always offer a login path so a logged-out admin is never locked
+        // out by the maintenance switch; admins bypass this screen.
+        Button(onClick = onLogin, modifier = Modifier.fillMaxWidth().height(50.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) {
+            Text("Log in", fontWeight = FontWeight.Bold) }
     }
 }
 
