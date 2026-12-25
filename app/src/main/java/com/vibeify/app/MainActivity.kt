@@ -1,4 +1,5 @@
 package com.vibeify.app
+import androidx.compose.ui.geometry.Offset
 
 import android.app.Activity
 import android.app.DownloadManager
