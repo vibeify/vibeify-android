@@ -48,7 +48,7 @@ jobs:
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/vibeify-release.jks"
           echo "KEYSTORE_FILE=$RUNNER_TEMP/vibeify-release.jks" >> "$GITHUB_ENV"
       - name: Build signed release APK
-        run: gradle assembleRelease --parallel --build-cache --workers=4 --no-daemon --stacktrace -x lint -x test
+        run: gradle assembleRelease --parallel --build-cache --max-workers=4 --no-daemon --stacktrace -x lint -x test
       - name: Verify APK
         run: |
           ls -lh app/build/outputs/apk/release/
