@@ -1,4 +1,4 @@
-name: Publish APK Release
+name: Publish VIBEIFY APK Release
 on:
   workflow_dispatch:
 permissions:
@@ -8,20 +8,21 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Download latest successful APK and create release
+      - name: Download latest successful build artifact
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-apk.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-          echo "Run $RUN_ID"
-          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n VIBEIFY-apk -D artifact
-          ls -R artifact
-          APK=$(find artifact -name '*.apk' | head -1)
-          test -n "$APK"
-          cp "$APK" vibeify.apk
-          ls -lh vibeify.apk
-          if gh release view v4.3 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload v4.3 vibeify.apk --clobber --repo "$GITHUB_REPOSITORY"
+          RUN_ID=$(gh run list --repo vibeify/vibeify-android --workflow build-apk.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          echo "Build run: $RUN_ID"
+          test -n "$RUN_ID" && test "$RUN_ID" != "null"
+          gh run download "$RUN_ID" --repo vibeify/vibeify-android --name VIBEIFY-APK --dir .
+          ls -lh VIBEIFY.apk
+      - name: Create or update v4.4 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v4.4 --repo vibeify/vibeify-android >/dev/null 2>&1; then
+            gh release upload v4.4 VIBEIFY.apk --repo vibeify/vibeify-android --clobber
           else
-            gh release create v4.3 vibeify.apk --title "VIBEIFY 4.3" --notes "VIBEIFY Android 4.3 (versionCode 8)" --repo "$GITHUB_REPOSITORY"
+            gh release create v4.4 VIBEIFY.apk --repo vibeify/vibeify-android --title "VIBEIFY 4.4" --notes "VIBEIFY v4.4 (versionCode 9) signed release APK."
           fi

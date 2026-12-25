@@ -1,17 +1,42 @@
 name: Build VIBEIFY APK
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
+        with:
+          distribution: temurin
+          java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '8.9' }
-      - name: Build release APK
-        run: gradle assembleRelease --console=plain
+      - name: Decode keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/vibeify-release.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/vibeify-release.jks" >> "$GITHUB_ENV"
+      - name: Build signed release APK
+        run: ./gradlew assembleRelease --stacktrace
+      - name: Verify APK
+        run: |
+          ls -lh app/build/outputs/apk/release/
+          cp app/build/outputs/apk/release/app-release.apk VIBEIFY.apk
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)
+          "$AAPT" dump badging VIBEIFY.apk | head -5
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs VIBEIFY.apk | grep -E "SHA-1|SHA-256"
       - uses: actions/upload-artifact@v4
         with:
-          name: VIBEIFY-apk
-          path: app/build/outputs/apk/release/*.apk
+          name: VIBEIFY-APK
+          path: VIBEIFY.apk

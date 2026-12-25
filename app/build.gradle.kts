@@ -13,8 +13,19 @@ android {
         versionCode = 9
         versionName = "4.4"
     }
+    signingConfigs {
+    create("release") {
+        val ks = System.getenv("KEYSTORE_FILE")
+        if (!ks.isNullOrBlank()) {
+            storeFile = file(ks)
+            storePassword = System.getenv("KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("KEY_ALIAS")
+            keyPassword = System.getenv("KEY_PASSWORD")
+        }
+    }
+}
     buildTypes {
-        release { isMinifyEnabled = true; isShrinkResources = true; signingConfig = signingConfigs.getByName("debug")
+        release { isMinifyEnabled = true; isShrinkResources = true; signingConfig = if (!System.getenv("KEYSTORE_FILE").isNullOrBlank()) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
