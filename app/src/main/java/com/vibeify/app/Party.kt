@@ -34,6 +34,9 @@ fun shareText(ctx: Context, title: String, text: String) {
   } catch (e: Exception) { }
 }
 
+
+
+fun Api.health(): Boolean = try { search("arijit singh").isNotEmpty() } catch (e: Exception) { false }
 object PlaylistTransfer {
   const val MAX_BYTES = 2_000_000
   fun exportJson(playlists: List<Playlist>): String {
