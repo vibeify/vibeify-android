@@ -4,6 +4,13 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+    <!-- REQUIRED by ExoPlayer setWakeMode(C.WAKE_MODE_NETWORK) in PlaybackService:
+         without WAKE_LOCK (partial wake lock) + ACCESS_WIFI_STATE (Wi-Fi lock)
+         the player throws SecurityException the moment playback starts,
+         crashing the app on every song tap. Both are normal permissions,
+         granted automatically at install - no runtime prompt. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
     <!-- Playback controls notification (runtime permission on Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <!-- Media/storage access for downloads and on-phone cached songs/artwork.
