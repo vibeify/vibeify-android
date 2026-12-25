@@ -42,7 +42,7 @@ import kotlin.math.sqrt
 object Recommend {
 
     /** One scored candidate with its full score breakdown and reason. */
-    data class Scored(
+    enum class SignalType { LIKE, PLAYLIST, NOT_INTERESTED, REPLAY, COMPLETE, EARLY_SKIP, PLAY, SKIP, SEARCH, SHARE } data class Signal(val track: Track, val type: SignalType, val atMillis: Long) data class Scored(
         val track: Track,
         val score: Double,
         val content: Double,
@@ -58,7 +58,7 @@ object Recommend {
         val madeForYou: List<Scored>,
         val recommended: List<Scored>,
         /** false for a guest / empty library: Made For You stays hidden. */
-        val personalized: Boolean,
+        val personalized: Boolean, val dailyMix: List<Scored> = emptyList(), val heavyRotation: List<Track> = emptyList(), val becauseYouListened: List<Scored> = emptyList(), val becauseArtist: String = "", val discover: List<Scored> = emptyList(),
     )
 
     // ---------------------------------------------------------- clusters ---
@@ -629,7 +629,7 @@ object Recommend {
         recent: List<Track> = emptyList(),
         playlists: List<Playlist> = emptyList(),
         followedArtists: List<String> = emptyList(),
-        searchHistory: List<String> = emptyList(),
+        searchHistory: List<String> = emptyList(), signals: List<Signal> = emptyList(),
         hourOfDay: Int = 12,
         count: Int = 15,
     ): HomeRows {
@@ -645,6 +645,6 @@ object Recommend {
         // Recommended is the broader 70/30 row and never repeats a
         // Made For You title; cold start it is the popularity lanes.
         val recommended = selectDiverse(scored, count, exploreRatio = 0.3, usedTitles)
-        return HomeRows(madeForYou, recommended, profile.hasHistory)
+        val negativeIds = signals.filter { it.type == SignalType.NOT_INTERESTED || it.type == SignalType.EARLY_SKIP }.map { it.track.id }.toSet(); val positive = signals.filter { it.type != SignalType.NOT_INTERESTED && it.type != SignalType.EARLY_SKIP }; val heavyRotation = (positive.map { it.track } + recent + liked).distinctBy { it.id }.take(count); val becauseArtist = (positive.map { it.track.artist } + recent.map { it.artist } + liked.map { it.artist }).filter { it.isNotBlank() }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: ""; val becauseYouListened = if (becauseArtist.isBlank()) emptyList() else scored.filter { it.track.artist.contains(becauseArtist, true) && it.track.id !in negativeIds }.take(count); val dailyMix = selectDiverse(scored.filter { it.track.id !in negativeIds }, count, exploreRatio = 0.25, HashSet(usedTitles)); val discover = selectDiverse(scored.filter { it.explore && it.track.id !in negativeIds }, count, exploreRatio = 0.6, HashSet(usedTitles)); return HomeRows(madeForYou, recommended, profile.hasHistory || signals.isNotEmpty(), dailyMix, heavyRotation, becauseYouListened, becauseArtist, discover)
     }
 }
