@@ -28,6 +28,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
@@ -98,12 +99,16 @@ class MainActivity : ComponentActivity() {
         // Palette is set before the first composition so a saved Light/
         // System choice never flashes dark, and no state is written
         // during composition.
-        val savedMode = getSharedPreferences("vibeify", 0)
-            .getString("themeMode", "Dark") ?: "Dark"
-        val night = (resources.configuration.uiMode and
-            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-            android.content.res.Configuration.UI_MODE_NIGHT_YES
-        applyPalette(savedMode == "Light" || (savedMode == "System" && !night))
+        // Guarded: a corrupt preference or resource quirk must never
+        // stop the app opening - fall back to the dark premium palette.
+        try {
+            val savedMode = getSharedPreferences("vibeify", 0)
+                .getString("themeMode", "Dark") ?: "Dark"
+            val night = (resources.configuration.uiMode and
+                android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+            applyPalette(savedMode == "Light" || (savedMode == "System" && !night))
+        } catch (e: Throwable) { applyPalette(false) }
         setContent {
             val actCtx = LocalContext.current
             var themeMode by remember { mutableStateOf(
@@ -660,7 +665,7 @@ fun loadTracks(ctx: Context, key: String, scope: String): List<Track> = try {
     val arr = JSONArray(ctx.getSharedPreferences("vibeify", 0).getString("$key:$scope", "[]"))
     (0 until arr.length()).map { val o = arr.getJSONObject(it)
         Track(o.optString("id"), o.optString("title"), o.optString("artist"), o.optInt("duration"), o.optString("art")) }
-} catch (e: Exception) { emptyList() }
+} catch (e: Throwable) { emptyList() }
 fun saveTracks(ctx: Context, key: String, scope: String, list: List<Track>) {
     val arr = JSONArray(); list.forEach { arr.put(JSONObject().put("id", it.id).put("title", it.title)
         .put("artist", it.artist).put("duration", it.duration).put("art", it.art)) }
@@ -672,7 +677,7 @@ fun loadPlaylists(ctx: Context, scope: String): List<Playlist> = try {
         Playlist(o.optString("id"), o.optString("name"), o.optString("description"),
         (0 until ta.length()).map { val t=ta.getJSONObject(it); Track(t.optString("id"),t.optString("title"),t.optString("artist"),t.optInt("duration"),t.optString("art")) },
         o.optLong("createdAt")) }
-} catch (e: Exception) { emptyList() }
+} catch (e: Throwable) { emptyList() }
 fun savePlaylists(ctx: Context, scope: String, list: List<Playlist>) {
     val arr=JSONArray(); list.forEach { p -> val ta=JSONArray(); p.tracks.forEach { ta.put(JSONObject().put("id",it.id).put("title",it.title).put("artist",it.artist).put("duration",it.duration).put("art",it.art)) }
         arr.put(JSONObject().put("id",p.id).put("name",p.name).put("description",p.description).put("createdAt",p.createdAt).put("tracks",ta)) }
@@ -691,7 +696,7 @@ fun loadRecoSignals(ctx: Context, scope: String): List<Recommend.Signal> = try {
             o.optString("artist"), o.optInt("duration"), o.optString("art"))
         if (t.id.isBlank()) null
         else Recommend.Signal(t, type, o.optLong("at")) }
-} catch (e: Exception) { emptyList() }
+} catch (e: Throwable) { emptyList() }
 fun saveRecoSignals(ctx: Context, scope: String, list: List<Recommend.Signal>) {
     val arr = JSONArray(); list.take(500).forEach { sig -> arr.put(JSONObject()
         .put("id", sig.track.id).put("title", sig.track.title)
@@ -751,7 +756,7 @@ fun loadSavedAlbums(ctx: Context, scope: String): List<Album> = try {
         .filter { it.key.isNotBlank() && it.title.isNotBlank() &&
             it.tracks.isNotEmpty() }
         .distinctBy { it.key }.take(100)
-} catch (e: Exception) { emptyList() }
+} catch (e: Throwable) { emptyList() }
 fun saveSavedAlbums(ctx: Context, scope: String, list: List<Album>) {
     val arr = JSONArray()
     list.take(100).forEach { a -> val ta = JSONArray()
@@ -879,8 +884,12 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     val ctx = LocalContext.current
     // Cloud starts before the library loads so the first screen already
     // shows the right account's scope (or guest), never a mixed copy.
-    val initialUid = remember { Cloud.init(ctx); Cloud.user?.uid.also { migrateLegacyLibrary(ctx, it) } }
-    val player = remember { PlayerState(ctx).also { it.connect() } }
+    val initialUid = remember {
+        // Cloud/migration failure = guest library, never a crash on open.
+        try { Cloud.init(ctx); Cloud.user?.uid.also { migrateLegacyLibrary(ctx, it) } }
+        catch (e: Throwable) { null } }
+    val player = remember { PlayerState(ctx).also {
+        try { it.connect() } catch (e: Throwable) { } } }
     DisposableEffect(player) { onDispose { player.release() } }
     var libraryScope by remember { mutableStateOf(initialUid ?: "guest") }
     var recent by remember { mutableStateOf(loadTracks(ctx, "recent", initialUid ?: "guest")) }
@@ -1259,10 +1268,18 @@ object HomeCache {
             .split("\n").filter { it.isNotBlank() } }
     val reco = remember(sections, recent, liked, playlists,
         followedArtists, searchHistory, recoSignals) {
-        Recommend.home(sections, liked = liked, recent = recent,
-            playlists = playlists, followedArtists = followedArtists,
-            searchHistory = searchHistory, signals = recoSignals,
-            hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) }
+        // Recommendations must never crash Home: any engine failure
+        // (bad cached data, unexpected metadata) hides the personal
+        // rows and the normal sections below still render.
+        try {
+            Recommend.home(sections, liked = liked, recent = recent,
+                playlists = playlists, followedArtists = followedArtists,
+                searchHistory = searchHistory, signals = recoSignals,
+                hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
+        } catch (e: Exception) {
+            Diagnostics.event("recommend_failed")
+            Recommend.HomeRows(emptyList(), emptyList(), personalized = false)
+        } }
     val madeForYou = reco.madeForYou.map { it.track }
     val recommended = reco.recommended.map { it.track }
     val allSectionTracks = sections.values.flatten().distinctBy { it.id }
@@ -2401,7 +2418,7 @@ object HomeCache {
                 progress >= start && progress < end
             withStyle(SpanStyle(color = color,
                 shadow = if (glow) Shadow(Color.White.copy(
-                    alpha = if (style == "Glow") .9f else .55f), androidx.compose.ui.geometry.Offset(0f, 0f),
+                    alpha = if (style == "Glow") .9f else .55f), Offset(0f, 0f),
                     if (style == "Glow") 36f else 24f) else null)) {
                 append(word)
             }

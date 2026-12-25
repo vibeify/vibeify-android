@@ -13,28 +13,38 @@ import kotlin.math.sqrt
  * app scale: candidates are only the Home sections already loaded, so
  * this adds no API, network or Firebase calls and nothing is uploaded.
  *
- * Three signals are blended per candidate, plus a popularity prior:
- *  1. Content-based - taste profile (liked / recent / playlists /
- *     followed artists / search history) matched against the candidate's
- *     artists, curated similar-artist clusters, language and mood.
- *  2. Collaborative - item-item / artist-artist co-occurrence learned
- *     from this user's own playlists, liked set and recent windows,
- *     cosine-normalised. Honest limit: there is no cross-user data in
- *     this app, so this is implicit-feedback CF on-device (artists this
- *     user saves/plays together are treated as similar for this user),
- *     not server-side collaborative filtering. No data is faked.
- *  3. Listening behaviour - recency and repeat-heard penalties,
- *     already-liked / already-in-playlist deprioritisation, daypart
- *     mood boost, junk-variant (cover/karaoke/slowed/remix...) penalty
- *     and a short-clip filter.
+ * Score (PDF architecture, established user) =
+ *   0.30 content + 0.30 behaviour + 0.20 user-similarity (on-device
+ *   collaborative co-occurrence) + 0.10 discovery + 0.10 popularity.
+ *  1. Content - taste profile (liked / recent / playlists / followed
+ *     artists / search history / recorded signals) matched against the
+ *     candidate's artists, similar-artist clusters, language and mood.
+ *  2. Behaviour - recorded signal weights (complete +3, like +5,
+ *     playlist +6, replay +4, early skip -4, not interested -10;
+ *     30-day half-life decay, deduped, capped per track), daypart
+ *     mood, repeat-heard and junk-variant penalties, short-clip filter.
+ *     Not-interested tracks are excluded outright, never just demoted.
+ *  3. User similarity - artist-artist co-occurrence learned from this
+ *     user's own playlists, liked set and recent windows, cosine-
+ *     normalised. Honest limit: there is no cross-user data in this
+ *     app, so this is implicit-feedback CF on-device, not server-side
+ *     collaborative filtering. No data is faked.
+ *  4. Discovery - novelty gated by similarity: an unknown artist near
+ *     the user's taste scores high, a known favourite or a totally
+ *     unrelated track scores low; fresh releases get a small lift.
+ *  5. Popularity - section position / cross-section presence prior.
  *
  * Weights (points, sum 100) slide with signal strength so cold start
- * reweights instead of breaking: no history = popularity/content lanes
- * (content 15, CF 0, behaviour 10, popularity 75); full history =
- * content 45, CF 25, behaviour 15, popularity 15. Selection then
- * enforces diversity: max 2 tracks per lead artist, no back-to-back
- * same artist, dedupe by normalised title, roughly 70/30
- * taste/explore in Recommended (80/20 in Made For You).
+ * leans on popularity instead of breaking: no history = content 15,
+ * behaviour 10, user-similarity 0, discovery 10, popularity 65; full
+ * history = the PDF 30/30/20/10/10 above. Selection then enforces
+ * diversity: max 2 tracks per lead artist, no back-to-back same
+ * artist, dedupe by normalised title across rows, taste/explore mix
+ * per row (Made For You 80/20, Recommended 70/30, Discover Weekly
+ * 30/70). Rows are derived only from sections already loaded plus
+ * the local library/signals - no extra API calls. Song radio already
+ * exists in the player (PlayerState.startRadio), so it is not
+ * duplicated as a Home row.
  *
  * Pure Kotlin with no Android dependencies: [home] takes the hour of
  * day as a parameter so the whole engine is unit-testable as-is.
@@ -42,23 +52,43 @@ import kotlin.math.sqrt
 object Recommend {
 
     /** One scored candidate with its full score breakdown and reason. */
-    enum class SignalType { LIKE, PLAYLIST, NOT_INTERESTED, REPLAY, COMPLETE, EARLY_SKIP, PLAY, SKIP, SEARCH, SHARE } data class Signal(val track: Track, val type: SignalType, val atMillis: Long) data class Scored(
+    data class Scored(
         val track: Track,
         val score: Double,
         val content: Double,
         val collaborative: Double,
         val behaviour: Double,
+        val discovery: Double,
         val popularity: Double,
+        /** Raw 0..1 discovery / popularity, for row derivation. */
+        val discoveryRaw: Double,
+        val popularityRaw: Double,
         val reason: String,
         /** true = discovery pick, false = from the user's own taste. */
         val explore: Boolean,
     )
 
+    /** Recorded listening signals (PDF weights). Persisted by the app
+     *  per account scope; the engine only reads them. */
+    enum class SignalType(val weight: Double) {
+        COMPLETE(3.0), LIKE(5.0), PLAYLIST(6.0), REPLAY(4.0),
+        EARLY_SKIP(-4.0), NOT_INTERESTED(-10.0),
+    }
+    data class Signal(val track: Track, val type: SignalType, val atMillis: Long)
+
     data class HomeRows(
         val madeForYou: List<Scored>,
         val recommended: List<Scored>,
-        /** false for a guest / empty library: Made For You stays hidden. */
-        val personalized: Boolean, val dailyMix: List<Scored> = emptyList(), val heavyRotation: List<Track> = emptyList(), val becauseYouListened: List<Scored> = emptyList(), val becauseArtist: String = "", val discover: List<Scored> = emptyList(), val discoverWeekly: List<Scored> = emptyList(), val hiddenGems: List<Scored> = emptyList(),
+        val discoverWeekly: List<Scored> = emptyList(),
+        val dailyMix: List<Scored> = emptyList(),
+        val becauseYouListened: List<Scored> = emptyList(),
+        /** Seed song title for the Because You Listened heading. */
+        val becauseSeedTitle: String = "",
+        val hiddenGems: List<Scored> = emptyList(),
+        /** The user's own most-replayed songs (from signals only). */
+        val heavyRotation: List<Track> = emptyList(),
+        /** false for a guest / empty library: personal rows stay hidden. */
+        val personalized: Boolean,
     )
 
     // ---------------------------------------------------------- clusters ---
@@ -220,17 +250,56 @@ object Recommend {
         val playlistTitles: Set<String>,
         val recentPosById: Map<String, Int>,
         val recentPosByTitle: Map<String, Int>,
+        val notInterestedIds: Set<String>,
+        val notInterestedTitles: Set<String>,
+        /** Decayed, deduped, per-track capped signal sum by track id. */
+        val trackSignal: Map<String, Double>,
+        /** Same, aggregated to lead-artist key (capped). */
+        val artistSignal: Map<String, Double>,
         /** 0 = cold start, 1 = full history; drives weight reweighting. */
         val strength: Double,
     ) {
         val hasHistory: Boolean get() = strength > 0.0
         val maxWeight: Double get() = topArtists.firstOrNull()?.second ?: 1.0
-        val topMood: Mood? get() = moods.maxByOrNull { it.value }?.key
+        val topMood: Mood? get() = moods.entries.filter { it.value > 0.0 }
+            .maxByOrNull { it.value }?.key
+    }
+
+    /** Dedupe + decay recorded signals. State signals (like / playlist
+     *  / not interested) count once per track, latest wins; event
+     *  signals (complete / replay / early skip) collapse repeats of
+     *  the same track inside 10 minutes (double callbacks, repeat-one
+     *  loops) so one listen can never farm weight. 30-day half-life;
+     *  anything older than a year is dropped. */
+    private fun dedupedSignals(signals: List<Signal>, nowMillis: Long):
+        List<Pair<Signal, Double>> {
+        val kept = ArrayList<Pair<Signal, Double>>()
+        val stateSeen = HashSet<String>()
+        val lastEventAt = HashMap<String, Long>()
+        for (sig in signals.sortedByDescending { it.atMillis }) {
+            if (sig.track.id.isBlank()) continue
+            val ageMs = (nowMillis - sig.atMillis).coerceAtLeast(0L)
+            if (ageMs > 365L * 24 * 3600 * 1000) continue
+            val key = sig.type.name + "|" + sig.track.id
+            when (sig.type) {
+                SignalType.LIKE, SignalType.PLAYLIST,
+                SignalType.NOT_INTERESTED -> if (!stateSeen.add(key)) continue
+                else -> {
+                    val last = lastEventAt[key]
+                    if (last != null && last - sig.atMillis < 10L * 60 * 1000) continue
+                    lastEventAt[key] = sig.atMillis
+                }
+            }
+            val decay = 0.5.pow(ageMs / (30.0 * 24 * 3600 * 1000))
+            kept.add(sig to sig.type.weight * decay)
+        }
+        return kept
     }
 
     private fun buildProfile(
         liked: List<Track>, recent: List<Track>, playlists: List<Playlist>,
         followedArtists: List<String>, searchHistory: List<String>,
+        signals: List<Pair<Signal, Double>> = emptyList(),
     ): Profile {
         val weights = HashMap<String, Double>()
         val names = HashMap<String, String>()
@@ -238,7 +307,7 @@ object Recommend {
         val moods = HashMap<Mood, Double>()
 
         fun addArtist(name: String, w: Double) {
-            if (w <= 0.0) return
+            if (w == 0.0) return
             val key = artistKey(name)
             if (key.length < 2) return
             weights[key] = (weights[key] ?: 0.0) + w
@@ -251,29 +320,60 @@ object Recommend {
             for (m in detectMoods(t)) moods[m] = (moods[m] ?: 0.0) + w * 0.6
         }
 
-        // Liked is the strongest explicit signal; recent decays by
-        // position (most recent first, as stored by the app).
-        liked.take(300).forEachIndexed { i, t -> addTrack(t, 3.0 * 0.995.pow(i)) }
-        recent.take(50).forEachIndexed { i, t -> addTrack(t, 2.6 * 0.93.pow(i)) }
+        // Recorded signals first, capped per track (+15 / -14) so no
+        // single song can dominate the profile. Library state below is
+        // the proxy for signals recorded before this feature existed
+        // (or on another device via cloud sync): liked = like +5,
+        // playlist track = playlist +6 (capped per artist), recent =
+        // a play with unknown outcome +1.5. Where a recorded signal of
+        // the same kind exists for a track, the proxy is skipped.
+        val signalByTrack = HashMap<String, Double>()
+        val signalTracks = HashMap<String, Track>()
+        val signalKinds = HashMap<String, MutableSet<SignalType>>()
+        for ((sig, w) in signals) {
+            signalByTrack[sig.track.id] = (signalByTrack[sig.track.id] ?: 0.0) + w
+            signalTracks[sig.track.id] = sig.track
+            signalKinds.getOrPut(sig.track.id) { HashSet() }.add(sig.type)
+        }
+        val cappedSignal = signalByTrack.mapValues { (_, v) -> v.coerceIn(-14.0, 15.0) }
+        val artistSignalRaw = HashMap<String, Double>()
+        for ((id, w) in cappedSignal) {
+            val t = signalTracks[id] ?: continue
+            addTrack(t, w)
+            val lead = leadKey(t)
+            if (lead.isNotEmpty())
+                artistSignalRaw[lead] = (artistSignalRaw[lead] ?: 0.0) + w
+        }
+        fun hasSignal(id: String, vararg types: SignalType) =
+            signalKinds[id]?.any { it in types } == true
+        liked.take(300).forEachIndexed { i, t ->
+            if (!hasSignal(t.id, SignalType.LIKE)) addTrack(t, 5.0 * 0.995.pow(i)) }
+        recent.take(50).forEachIndexed { i, t ->
+            if (!hasSignal(t.id, SignalType.COMPLETE, SignalType.REPLAY,
+                    SignalType.EARLY_SKIP))
+                addTrack(t, 1.5 * 0.93.pow(i)) }
         followedArtists.forEach { name ->
-            addArtist(name, 4.0)
+            addArtist(name, 5.0)
             when (CLUSTER_OF[artistKey(name)]?.first) {
                 2 -> languages[Lang.PUNJABI] = (languages[Lang.PUNJABI] ?: 0.0) + 2.0
                 8, 9 -> languages[Lang.ENGLISH] = (languages[Lang.ENGLISH] ?: 0.0) + 2.0
                 10 -> languages[Lang.BHOJPURI] = (languages[Lang.BHOJPURI] ?: 0.0) + 2.0
             }
         }
-        // Playlists are real taste, capped per lead artist so one big
-        // playlist cannot drown out likes and recent listening.
-        val playlistPerArtist = HashMap<String, Int>()
+        // Playlists are real taste (+6), capped at +12 per lead artist
+        // so one big playlist cannot drown out likes and listening.
+        val playlistWeightByArtist = HashMap<String, Double>()
         var playlistTracks = 0
         for (p in playlists) {
             for (t in p.tracks) {
                 playlistTracks++
+                if (hasSignal(t.id, SignalType.PLAYLIST)) continue
                 val lead = leadKey(t)
-                if ((playlistPerArtist[lead] ?: 0) >= 4) continue
-                playlistPerArtist[lead] = (playlistPerArtist[lead] ?: 0) + 1
-                addTrack(t, 1.1)
+                val used = playlistWeightByArtist[lead] ?: 0.0
+                if (used >= 12.0) continue
+                val w = min(6.0, 12.0 - used)
+                playlistWeightByArtist[lead] = used + w
+                addTrack(t, w)
             }
         }
         // Search intent counts before a play: a searched artist, mood or
@@ -300,9 +400,9 @@ object Recommend {
             if (lang != null) languages[lang] = (languages[lang] ?: 0.0) + 2.0 * decay
         }
 
-        val signals = liked.size + recent.size + followedArtists.size * 2 +
-            playlistTracks / 4 + searches.size
-        val strength = min(1.0, signals / 15.0)
+        val signalCount = liked.size + recent.size + followedArtists.size * 2 +
+            playlistTracks / 4 + searches.size + cappedSignal.size
+        val strength = min(1.0, signalCount / 15.0)
         if (strength == 0.0) {
             // Cold-start lanes: broad popularity priors so a guest still
             // gets a sensible language/mood mix, not a random shuffle.
@@ -313,7 +413,8 @@ object Recommend {
         return Profile(
             artistWeights = weights,
             artistNames = names,
-            topArtists = weights.entries.map { it.key to it.value }
+            topArtists = weights.entries.filter { it.value > 0.0 }
+                .map { it.key to it.value }
                 .sortedByDescending { it.second }.take(12),
             languages = languages,
             moods = moods,
@@ -322,6 +423,15 @@ object Recommend {
             playlistTitles = playlists.flatMap { p -> p.tracks.map { normTitle(it.title) } }.toSet(),
             recentPosById = recent.mapIndexed { i, t -> t.id to i }.toMap(),
             recentPosByTitle = recent.mapIndexed { i, t -> normTitle(t.title) to i }.toMap(),
+            notInterestedIds = signals.filter {
+                it.first.type == SignalType.NOT_INTERESTED }
+                .map { it.first.track.id }.toSet(),
+            notInterestedTitles = signals.filter {
+                it.first.type == SignalType.NOT_INTERESTED }
+                .map { normTitle(it.first.track.title) }.toSet(),
+            trackSignal = cappedSignal,
+            artistSignal = artistSignalRaw.mapValues {
+                it.value.coerceIn(-20.0, 20.0) },
             strength = strength,
         )
     }
@@ -436,12 +546,14 @@ object Recommend {
         co: CoOccurrence, hourOfDay: Int,
     ): List<Scored> {
         val s = profile.strength
-        // Cold start reweights to popularity lanes; full history is
-        // content 45 / CF 25 / behaviour 15 / popularity 15.
-        val wContent = 15.0 + 30.0 * s
-        val wCf = 25.0 * s
-        val wBehaviour = 10.0 + 5.0 * s
-        val wPopularity = 75.0 - 60.0 * s
+        // PDF weights at full history: content 30 / behaviour 30 /
+        // user-similarity 20 / discovery 10 / popularity 10. Cold
+        // start (s = 0) leans on popularity instead: 15/10/0/10/65.
+        val wContent = 15.0 + 15.0 * s
+        val wBehaviour = 10.0 + 20.0 * s
+        val wCf = 20.0 * s
+        val wDiscovery = 10.0
+        val wPopularity = 65.0 - 55.0 * s
 
         val totalLang = profile.languages.values.sum().takeIf { it > 0.0 } ?: 1.0
         val totalMood = profile.moods.values.sum().takeIf { it > 0.0 } ?: 1.0
@@ -460,8 +572,11 @@ object Recommend {
             val t = c.track
             val titleKey = normTitle(t.title)
             if (titleKey.isEmpty()) continue
-            // Already liked: never recommend it back.
+            // Already liked: never recommend it back. Not interested:
+            // excluded outright (PDF -10 plus hard exclusion).
             if (t.id in profile.likedIds || titleKey in profile.likedTitles) continue
+            if (t.id in profile.notInterestedIds ||
+                titleKey in profile.notInterestedTitles) continue
 
             val credits = creditsOf(t)
             val lead = leadKey(t)
@@ -490,9 +605,12 @@ object Recommend {
                     }
                 }
             }
-            val langShare = (profile.languages[detectLanguage(t)] ?: 0.0) / totalLang
+            val langShare = ((profile.languages[detectLanguage(t)] ?: 0.0) / totalLang)
+                .coerceIn(0.0, 1.0)
             val trackMoods = detectMoods(t)
-            val moodShare = trackMoods.maxOfOrNull { (profile.moods[it] ?: 0.0) / totalMood } ?: 0.0
+            val moodShare = (trackMoods.maxOfOrNull {
+                (profile.moods[it] ?: 0.0) / totalMood } ?: 0.0).coerceIn(0.0, 1.0)
+            affinity = affinity.coerceIn(0.0, 1.0)
             val contentRaw = min(1.0,
                 affinity * 0.62 + similar * 0.18 + langShare * 0.12 + moodShare * 0.08)
 
@@ -512,22 +630,30 @@ object Recommend {
                 cfRaw = min(1.0, acc / cfWeightSum)
             }
 
-            // --- behaviour: daypart/fresh boosts, repeat and junk penalties
-            var behaviourRaw = 0.0
-            if (trackMoods.any { it in daypart }) behaviourRaw += 0.35
-            if (FRESH_TITLE.containsMatchIn(t.title)) behaviourRaw += 0.15
-            if (JUNK_TITLE.containsMatchIn(t.title)) behaviourRaw -= 0.9
-            if (t.duration in 1 until 100) behaviourRaw -= 0.8
-            if (t.art.isBlank()) behaviourRaw -= 0.15
+            // --- behaviour (0..1, centred at 0.5): recorded signals
+            // for this track/artist, daypart/fresh boosts, repeat and
+            // junk penalties.
+            val trackSig = ((profile.trackSignal[t.id] ?: 0.0) / 15.0)
+                .coerceIn(-1.0, 1.0)
+            val artistSig = ((profile.artistSignal[lead] ?: 0.0) / 20.0)
+                .coerceIn(-1.0, 1.0)
+            var behaviourRaw = 0.5 + trackSig * 0.28 + artistSig * 0.18
+            if (trackMoods.any { it in daypart }) behaviourRaw += 0.12
+            if (FRESH_TITLE.containsMatchIn(t.title)) behaviourRaw += 0.05
+            if (JUNK_TITLE.containsMatchIn(t.title)) behaviourRaw -= 0.45
+            if (t.duration in 1 until 100) behaviourRaw -= 0.4
+            if (t.art.isBlank()) behaviourRaw -= 0.05
             // Repeat-heard: the app stores recent deduped by id, so
             // recency position is the repeat proxy (heard just now =
-            // strongest penalty, fading down the list).
+            // strongest penalty, fading down the list). Recorded
+            // replay/complete signals above carry the positive side.
             val recentPos = profile.recentPosById[t.id]
                 ?: profile.recentPosByTitle[titleKey]
-            if (recentPos != null) behaviourRaw -= 0.9 * 0.85.pow(recentPos)
+            if (recentPos != null) behaviourRaw -= 0.3 * 0.85.pow(recentPos)
             // Already saved in a playlist: known, not a discovery.
-            if (titleKey in profile.playlistTitles) behaviourRaw -= 0.55
-            behaviourRaw = behaviourRaw.coerceIn(-1.2, 0.6)
+            val known = titleKey in profile.playlistTitles || recentPos != null
+            if (titleKey in profile.playlistTitles) behaviourRaw -= 0.18
+            behaviourRaw = behaviourRaw.coerceIn(0.0, 1.0)
 
             // --- popularity prior: early section position + surfaced by
             // several sections + trending/new section membership.
@@ -537,10 +663,24 @@ object Recommend {
                     (if (c.trending) 0.15 else 0.0) +
                     (if (c.freshSection) 0.10 else 0.0))
 
+            // --- discovery: novelty gated by similarity to taste, so
+            // an unknown-but-nearby artist beats both a known
+            // favourite and a totally unrelated track.
+            val novelty = 1.0 - affinity
+            val gate = max(max(similar, cfRaw),
+                max(langShare, moodShare) * 0.4)
+            var discoveryRaw = 0.65 * novelty * gate +
+                (1.0 - popularityRaw) * 0.2 * novelty
+            if (c.freshSection) discoveryRaw += 0.15 * novelty
+            if (c.trending) discoveryRaw -= 0.05
+            if (known) discoveryRaw *= 0.3
+            discoveryRaw = discoveryRaw.coerceIn(0.0, 1.0)
+
             val topMood = profile.topMood
             val content = wContent * contentRaw
             val collaborative = wCf * cfRaw
             val behaviour = wBehaviour * behaviourRaw
+            val discovery = wDiscovery * discoveryRaw
             val popularity = wPopularity * popularityRaw
             val reason = when {
                 affinity >= 0.25 -> "Because you like $affinityName"
@@ -548,6 +688,7 @@ object Recommend {
                 similar >= 0.25 && similarTo.isNotEmpty() -> "Similar to $similarTo"
                 profile.hasHistory && topMood != null && topMood in trackMoods ->
                     "For your ${topMood.name.lowercase()} mood"
+                discoveryRaw >= 0.45 -> "A discovery for you"
                 c.trending -> "Trending now"
                 c.freshSection -> "New release pick"
                 profile.hasHistory -> "New for you"
@@ -555,11 +696,14 @@ object Recommend {
             }
             out.add(Scored(
                 track = t,
-                score = content + collaborative + behaviour + popularity,
+                score = content + collaborative + behaviour + discovery + popularity,
                 content = content,
                 collaborative = collaborative,
                 behaviour = behaviour,
+                discovery = discovery,
                 popularity = popularity,
+                discoveryRaw = discoveryRaw,
+                popularityRaw = popularityRaw,
                 reason = reason,
                 explore = affinity < 0.18,
             ))
@@ -574,8 +718,9 @@ object Recommend {
     private fun selectDiverse(
         scored: List<Scored>, count: Int, exploreRatio: Double,
         usedTitles: MutableSet<String>,
+        scoreOf: (Scored) -> Double = { it.score },
     ): List<Scored> {
-        val sorted = scored.sortedByDescending { it.score }
+        val sorted = scored.sortedByDescending(scoreOf)
         val exploreTarget = (count * exploreRatio).roundToInt()
         val picked = ArrayList<Scored>(count)
         val perArtist = HashMap<String, Int>()
@@ -619,9 +764,21 @@ object Recommend {
 
     // -------------------------------------------------------------- entry ---
 
+    /** Deterministic 0..1 jitter per track per period, so Discover
+     *  Weekly is stable within a week and Daily Mix within a day
+     *  without any server playlist or stored state. */
+    private fun periodJitter(trackId: String, period: Long): Double {
+        var h = period * 2654435761L
+        for (ch in trackId) h = h * 31 + ch.code
+        return ((h and 0xFFFFL) / 65535.0)
+    }
+
     /**
      * Build the Home rows from the sections already loaded.
      * [hourOfDay] is 0-23 local time, for the daypart mood boost.
+     * [nowMillis] drives signal decay and the daily/weekly seeds.
+     * Personal rows need history; a cold-start guest gets only the
+     * popularity-leaning Recommended row.
      */
     fun home(
         sections: Map<String, List<Track>>,
@@ -629,12 +786,17 @@ object Recommend {
         recent: List<Track> = emptyList(),
         playlists: List<Playlist> = emptyList(),
         followedArtists: List<String> = emptyList(),
-        searchHistory: List<String> = emptyList(), signals: List<Signal> = emptyList(),
+        searchHistory: List<String> = emptyList(),
+        signals: List<Signal> = emptyList(),
         hourOfDay: Int = 12,
+        nowMillis: Long = System.currentTimeMillis(),
         count: Int = 15,
     ): HomeRows {
-        if (sections.isEmpty()) return HomeRows(emptyList(), emptyList(), false)
-        val profile = buildProfile(liked, recent, playlists, followedArtists, searchHistory)
+        if (sections.isEmpty()) return HomeRows(emptyList(), emptyList(),
+            personalized = false)
+        val decayed = dedupedSignals(signals, nowMillis)
+        val profile = buildProfile(liked, recent, playlists, followedArtists,
+            searchHistory, decayed)
         val co = buildCoOccurrence(liked, recent, playlists)
         val scored = scoreAll(candidatesOf(sections), profile, co, hourOfDay)
         val usedTitles = HashSet<String>()
@@ -645,6 +807,96 @@ object Recommend {
         // Recommended is the broader 70/30 row and never repeats a
         // Made For You title; cold start it is the popularity lanes.
         val recommended = selectDiverse(scored, count, exploreRatio = 0.3, usedTitles)
-        val negativeIds = signals.filter { it.type == SignalType.NOT_INTERESTED || it.type == SignalType.EARLY_SKIP }.map { it.track.id }.toSet(); val positive = signals.filter { it.type != SignalType.NOT_INTERESTED && it.type != SignalType.EARLY_SKIP }; val heavyRotation = (positive.map { it.track } + recent + liked).distinctBy { it.id }.take(count); val becauseArtist = (positive.map { it.track.artist } + recent.map { it.artist } + liked.map { it.artist }).filter { it.isNotBlank() }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: ""; val becauseYouListened = if (becauseArtist.isBlank()) emptyList() else scored.filter { it.track.artist.contains(becauseArtist, true) && it.track.id !in negativeIds }.take(count); val dailyMix = selectDiverse(scored.filter { it.track.id !in negativeIds }, count, exploreRatio = 0.25, HashSet(usedTitles)); val discover = selectDiverse(scored.filter { it.explore && it.track.id !in negativeIds }, count, exploreRatio = 0.6, HashSet(usedTitles)); return HomeRows(madeForYou, recommended, profile.hasHistory || signals.isNotEmpty(), dailyMix, heavyRotation, becauseYouListened, becauseArtist, discover, discover, scored.filter { it.explore && it.track.id !in negativeIds }.take(count))
+        if (!profile.hasHistory)
+            return HomeRows(madeForYou, recommended, personalized = false)
+
+        // Extra personal rows, each deduped against every row above
+        // and shown only when at least 4 real picks exist, so a thin
+        // candidate pool never produces a fake-looking row.
+        // A discarded thin row must not consume titles from later rows.
+        fun row(build: () -> List<Scored>): List<Scored> {
+            val before = HashSet(usedTitles)
+            val picks = build()
+            if (picks.size >= 4) return picks
+            usedTitles.clear(); usedTitles.addAll(before)
+            return emptyList()
+        }
+        val day = nowMillis / (24L * 3600 * 1000)
+        val week = day / 7
+
+        // Because You Listened: same artist / same similar-artist
+        // cluster as the most recent (else most liked) seed song.
+        val seed = recent.firstOrNull() ?: liked.firstOrNull()
+        var because: List<Scored> = emptyList()
+        if (seed != null) {
+            usedTitles.add(normTitle(seed.title))
+            val seedLead = leadKey(seed)
+            val seedCluster = CLUSTER_OF[seedLead]?.first
+            val near = scored.filter { r ->
+                val lead = leadKey(r.track)
+                lead == seedLead ||
+                    (seedCluster != null && CLUSTER_OF[lead]?.first == seedCluster)
+            }
+            because = row { selectDiverse(near, 10, exploreRatio = 0.3,
+                usedTitles) { r ->
+                r.score + if (leadKey(r.track) == seedLead) 12.0 else 0.0 } }
+        }
+        // Discover Weekly: discovery-heavy (30/70), stable for a week.
+        val discoverWeekly = row { selectDiverse(scored, 10,
+            exploreRatio = 0.7, usedTitles) { r ->
+            r.score + 25.0 * r.discoveryRaw +
+                6.0 * periodJitter(r.track.id, week) } }
+        // Daily Mix: taste-leaning with the daypart behaviour already
+        // in the score, stable for a day.
+        val dailyMix = row { selectDiverse(scored, 10,
+            exploreRatio = 0.3, usedTitles) { r ->
+            r.score + 8.0 * periodJitter(r.track.id, day) } }
+        // Hidden Gems: low popularity, real discovery value. Filtered
+        // first so the row can never fill up with chart tracks.
+        val gems = scored.filter {
+            it.popularityRaw <= 0.5 && it.discoveryRaw >= 0.25 }
+        val hiddenGems = if (gems.size < 4) emptyList()
+            else row { selectDiverse(gems, 10, exploreRatio = 0.8,
+                usedTitles) { r ->
+                r.score + 30.0 * r.discoveryRaw - 20.0 * r.popularityRaw } }
+
+        // Heavy Rotation: the user's own songs by decayed complete /
+        // replay count from recorded signals only (recent alone has
+        // no play counts, so nothing is invented for older history).
+        // Not-interested songs are excluded here too.
+        val plays = HashMap<String, Double>()
+        val playTracks = HashMap<String, Track>()
+        for ((sig, w) in decayed) {
+            val units = when (sig.type) {
+                SignalType.COMPLETE -> w / SignalType.COMPLETE.weight
+                SignalType.REPLAY -> w / SignalType.REPLAY.weight * 1.33
+                else -> continue
+            }
+            plays[sig.track.id] = (plays[sig.track.id] ?: 0.0) + units
+            playTracks[sig.track.id] = sig.track
+        }
+        val likedIds = liked.map { it.id }.toSet()
+        val heavyRotation = plays.entries
+            .filter { (id, n) -> n >= 1.8 || (n >= 0.9 && id in likedIds) }
+            .filter { (id, _) -> id !in profile.notInterestedIds }
+            .sortedByDescending { it.value }
+            .mapNotNull { playTracks[it.key] }
+            .distinctBy { normTitle(it.title) }
+            .take(10)
+            .let { if (it.size >= 3) it else emptyList() }
+
+        return HomeRows(
+            madeForYou = madeForYou,
+            recommended = recommended,
+            discoverWeekly = discoverWeekly,
+            dailyMix = dailyMix,
+            becauseYouListened = because,
+            becauseSeedTitle = if (because.isNotEmpty())
+                seed?.title.orEmpty() else "",
+            hiddenGems = hiddenGems,
+            heavyRotation = heavyRotation,
+            personalized = true,
+        )
     }
+
 }
