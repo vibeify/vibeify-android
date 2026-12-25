@@ -24,8 +24,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
-import androidx.compose.ui.geometry.Offset
-
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -56,6 +54,9 @@ import java.text.SimpleDateFormat
 import java.util.*
 
 val Cobalt = Color(0xFF3454A1); val Bg = Color(0xFF171817); val Card = Color(0xFF222422)
+/** Cleartext traffic is disabled; upgrade http stream/download URLs. */
+fun httpsUrl(u: String): String =
+    if (u.startsWith("http://")) "https://" + u.removePrefix("http://") else u
 val Muted = Color(0xFFB8BDB8); val Accent = Color(0xFF7FA6FF)
 
 class MainActivity : ComponentActivity() {
@@ -250,19 +251,20 @@ class PlayerState(context: Context) {
             if (index != startIndex || controller !== c) return@launch
             fun valid(u: String?) = !u.isNullOrBlank() &&
                 (u.startsWith("http://") || u.startsWith("https://"))
+            // httpsUrl() applied at addMediaItem below (cleartext is off).
             windowEditing = true
             try {
                 if (!pruneWindow(c)) return@launch
                 if (nextTrack != null && nextI != null && valid(nu) &&
                     windowNeighbour(c, 1) != nextI && nextIndexAfter(index) == nextI) {
-                    c.addMediaItem(c.mediaItemCount, mediaItem(nextTrack, nu!!))
+                    c.addMediaItem(c.mediaItemCount, mediaItem(nextTrack, httpsUrl(nu!!)))
                     windowIndices = windowIndices + nextI
                 }
                 if (prevTrack != null && prevI != null && valid(pu) &&
                     windowNeighbour(c, -1) != prevI && prevIndexBefore(index) == prevI) {
                     // Inserting before the playing item does not interrupt it;
                     // it only enables the previous button in the notification.
-                    c.addMediaItem(0, mediaItem(prevTrack, pu!!))
+                    c.addMediaItem(0, mediaItem(prevTrack, httpsUrl(pu!!)))
                     windowIndices = listOf(prevI) + windowIndices
                 }
             } catch (e: Exception) { } finally { windowEditing = false }
@@ -315,7 +317,7 @@ class PlayerState(context: Context) {
             }
             try {
                 windowToken++ // cancel preloads for the previous track
-                c.setMediaItem(mediaItem(t, url)); windowIndices = listOf(index)
+                c.setMediaItem(mediaItem(t, httpsUrl(url))); windowIndices = listOf(index)
                 c.prepare(); c.play()
                 try { onTrackStarted?.invoke(t) } catch (e: Exception) { }
                 preloadWindow(gen)
@@ -324,7 +326,25 @@ class PlayerState(context: Context) {
             }
         }
     }
-    fun toggle() { controller?.let { if (it.isPlaying) it.pause() else it.play() } }
+    fun toggle() {
+        val c = controller
+        if (c == null) { // service never bound / bind failed: retry properly
+            if (current != null) { error = null; consecutiveFailures = 0; connect(); startCurrent() }
+            return
+        }
+        when {
+            c.isPlaying -> c.pause()
+            // After STATE_ENDED (queue finished), a player error, or an
+            // idle/unprepared player, plain play() is a no-op in Media3 -
+            // the button looked dead. Restart the current track with a
+            // fresh stream URL instead (also covers expired URLs).
+            error != null || c.playbackState == Player.STATE_ENDED ||
+                c.playbackState == Player.STATE_IDLE -> {
+                error = null; consecutiveFailures = 0; startCurrent()
+            }
+            else -> c.play()
+        }
+    }
     fun next(auto: Boolean = false) {
         if (auto && repeat == 2) { controller?.seekTo(0); controller?.play(); return }
         val c = controller
@@ -354,10 +374,16 @@ class PlayerState(context: Context) {
                 error = "Download could not start."; return@launch }
             try {
                 val safeName = t.title.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().ifBlank { "song" }
-                val req = DownloadManager.Request(Uri.parse(url))
+                val req = DownloadManager.Request(Uri.parse(httpsUrl(url)))
                     .setTitle(t.title).setDescription(t.artist)
                     .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                    .setDestinationInExternalPublicDir(Environment.DIRECTORY_MUSIC, "VIBEIFY/$safeName.m4a")
+                // Public Music folder needs no permission on Android 10+;
+                // on Android 9 and below it would need WRITE_EXTERNAL_STORAGE,
+                // so use the app-specific folder there instead of asking.
+                if (android.os.Build.VERSION.SDK_INT >= 29)
+                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_MUSIC, "VIBEIFY/$safeName.m4a")
+                else
+                    req.setDestinationInExternalFilesDir(ctx, Environment.DIRECTORY_MUSIC, "VIBEIFY/$safeName.m4a")
                 (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
             } catch (e: Exception) { error = "Download could not start." }
         }
@@ -480,7 +506,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     LaunchedEffect(Unit) {
         delay(1500)
         try {
-            val v = withContext(Dispatchers.IO) { Api.version.get() }
+            val v = withContext(Dispatchers.IO) { Api.version.get().safe() }
             val prefs = ctx.getSharedPreferences("vibeify", 0)
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
             // The once-a-day date is written only when the popup is
@@ -569,15 +595,57 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     }
 }
 
-// Home sections survive tab switches (the screen itself does not) and are
-// reused for 10 minutes instead of refetching five searches on every visit.
+// Home sections survive tab switches (the screen itself does not), are
+// reused for 10 minutes instead of refetching five searches on every
+// visit, and are persisted so a cold start shows Home instantly instead
+// of shimmer + five searches. A partial load (some sections failed) is
+// only trusted for a minute, so missing sections retry soon instead of
+// staying absent for the whole TTL.
 object HomeCache {
     var sections: Map<String, List<Track>> = emptyMap()
     var fetchedAt: Long = 0L
     const val TTL_MS: Long = 10 * 60 * 1000L
+    const val PARTIAL_TTL_MS: Long = 60 * 1000L
+
+    fun load(ctx: Context) {
+        if (sections.isNotEmpty()) return
+        try {
+            val prefs = ctx.getSharedPreferences("vibeify", 0)
+            val raw = prefs.getString("homeCache", null) ?: return
+            val obj = JSONObject(raw); val out = linkedMapOf<String, List<Track>>()
+            obj.keys().forEach { title ->
+                val arr = obj.optJSONArray(title) ?: JSONArray()
+                val tracks = (0 until arr.length()).map { val o = arr.getJSONObject(it)
+                    Track(o.optString("id"), o.optString("title"), o.optString("artist"),
+                        o.optInt("duration"), o.optString("art")) }
+                    .filter { it.id.isNotBlank() }
+                if (tracks.isNotEmpty()) out[title] = tracks
+            }
+            if (out.isNotEmpty()) {
+                sections = out
+                fetchedAt = prefs.getLong("homeCacheAt", 0L)
+            }
+        } catch (e: Exception) { }
+    }
+    fun save(ctx: Context) {
+        try {
+            val obj = JSONObject()
+            sections.forEach { (title, tracks) ->
+                val arr = JSONArray()
+                tracks.forEach { arr.put(JSONObject().put("id", it.id).put("title", it.title)
+                    .put("artist", it.artist).put("duration", it.duration).put("art", it.art)) }
+                obj.put(title, arr)
+            }
+            ctx.getSharedPreferences("vibeify", 0).edit()
+                .putString("homeCache", obj.toString())
+                .putLong("homeCacheAt", fetchedAt).apply()
+        } catch (e: Exception) { }
+    }
 }
 
 @Composable fun HomeScreen(player: PlayerState, recent: List<Track> = emptyList()) {
+    val ctx = LocalContext.current
+    remember { HomeCache.load(ctx); true }
     var sections by remember { mutableStateOf(HomeCache.sections) }
     var loading by remember { mutableStateOf(HomeCache.sections.isEmpty()) }
     var retry by remember { mutableIntStateOf(0) }
@@ -597,7 +665,15 @@ object HomeCache {
             withContext(Dispatchers.Main) {
                 if (tracks.isNotEmpty()) { fresh = fresh + (title to tracks); sections = fresh; loaded++ } }
         } } }
-        if (loaded > 0) { HomeCache.sections = fresh; HomeCache.fetchedAt = System.currentTimeMillis() }
+        if (loaded > 0) {
+            HomeCache.sections = fresh
+            // Full load: trust for the whole TTL. Partial load: backdate
+            // so the missing sections are retried after PARTIAL_TTL_MS
+            // (the sections that did load stay on screen meanwhile).
+            HomeCache.fetchedAt = if (loaded >= queries.size) System.currentTimeMillis()
+                else System.currentTimeMillis() - (HomeCache.TTL_MS - HomeCache.PARTIAL_TTL_MS)
+            HomeCache.save(ctx)
+        }
         loading = false
     }
     LazyColumn(Modifier.fillMaxSize()) {
@@ -678,21 +754,26 @@ object HomeCache {
     }
 }
 
+@Composable fun TrackListItem(tracks: List<Track>, i: Int, player: PlayerState) {
+    val t = tracks[i]
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+        .background(if (player.current?.id == t.id) Cobalt.copy(alpha = .35f) else Color.Transparent)
+        .clickable { player.play(tracks, i) }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        AsyncImage(t.art, null, Modifier.size(56.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(t.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
+            Text(t.artist, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+        }
+        if (player.current?.id == t.id && player.playing) Icon(Icons.Default.GraphicEq, null, tint = Accent)
+        Text(fmt(t.duration * 1000L), color = Muted, fontSize = 12.sp)
+    }
+}
+
 @Composable fun TrackList(tracks: List<Track>, player: PlayerState) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
-        itemsIndexed(tracks, key = { i, t -> t.id + "#" + i }) { i, t ->
-            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
-                .background(if (player.current?.id == t.id) Cobalt.copy(alpha = .35f) else Color.Transparent)
-                .clickable { player.play(tracks, i) }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                AsyncImage(t.art, null, Modifier.size(56.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(t.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
-                    Text(t.artist, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
-                }
-                if (player.current?.id == t.id && player.playing) Icon(Icons.Default.GraphicEq, null, tint = Accent)
-                Text(fmt(t.duration * 1000L), color = Muted, fontSize = 12.sp)
-            }
+        itemsIndexed(tracks, key = { i, t -> t.id + "#" + i }) { i, _ ->
+            TrackListItem(tracks, i, player)
         }
     }
 }
@@ -767,44 +848,58 @@ object HomeCache {
     var selected by remember { mutableStateOf<Playlist?>(null) }
     var creating by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
-    Column(Modifier.fillMaxSize()) {
-        Header(); SectionTitle("Library")
-        val u = Cloud.user
-        Box(Modifier.padding(horizontal=20.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Card).padding(18.dp)) {
-            Row(verticalAlignment=Alignment.CenterVertically) {
-                val photo = u?.photoUrl?.toString()
-                if (!photo.isNullOrBlank()) AsyncImage(photo,null,Modifier.size(52.dp).clip(CircleShape),contentScale=ContentScale.Crop)
-                else Box(Modifier.size(52.dp).clip(CircleShape).background(Cobalt),contentAlignment=Alignment.Center){ Icon(Icons.Default.Person,null,tint=Color.White) }
-                Spacer(Modifier.width(14.dp)); Column(Modifier.weight(1f)) {
-                    Text(u?.displayName?.ifBlank{null} ?: u?.email ?: "Guest listener",color=Color.White,fontWeight=FontWeight.Black,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-                    Text(when { Cloud.isAdmin -> "Admin • cloud sync on"; u!=null && Cloud.pullDoneUid==u.uid -> "Cloud sync on"; u!=null -> "Syncing your library..."; else -> "Log in to sync your library" },color=Muted,fontSize=12.sp)
+    val u = Cloud.user
+    // One scrolling list for the whole screen: the old fixed Column with
+    // an unbounded playlist section pushed Liked Songs off the bottom on
+    // small screens (and with many playlists) with no way to reach it.
+    LazyColumn(Modifier.fillMaxSize()) {
+        item { Header(); SectionTitle("Library") }
+        item {
+            Box(Modifier.padding(horizontal=20.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Card).padding(18.dp)) {
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    val photo = u?.photoUrl?.toString()
+                    if (!photo.isNullOrBlank()) AsyncImage(photo,null,Modifier.size(52.dp).clip(CircleShape),contentScale=ContentScale.Crop)
+                    else Box(Modifier.size(52.dp).clip(CircleShape).background(Cobalt),contentAlignment=Alignment.Center){ Icon(Icons.Default.Person,null,tint=Color.White) }
+                    Spacer(Modifier.width(14.dp)); Column(Modifier.weight(1f)) {
+                        Text(u?.displayName?.ifBlank{null} ?: u?.email ?: "Guest listener",color=Color.White,fontWeight=FontWeight.Black,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Text(when { Cloud.isAdmin -> "Admin • cloud sync on"; u!=null && Cloud.pullDoneUid==u.uid -> "Cloud sync on"; u!=null -> "Syncing your library..."; else -> "Log in to sync your library" },color=Muted,fontSize=12.sp)
+                    }
+                    if (u==null) Button(onClick=onAuth,colors=ButtonDefaults.buttonColors(containerColor=Cobalt)){ Text("Log in") }
+                    else TextButton(onClick=onSignOut){ Text("Sign out") }
                 }
-                if (u==null) Button(onClick=onAuth,colors=ButtonDefaults.buttonColors(containerColor=Cobalt)){ Text("Log in") }
-                else TextButton(onClick=onSignOut){ Text("Sign out") }
+            }
+            Spacer(Modifier.height(14.dp))
+            Box(Modifier.padding(horizontal = 20.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp))
+                .background(Brush.linearGradient(listOf(Cobalt, Color(0xFF5B3DF0)))).padding(22.dp)) {
+                Column { Icon(Icons.Default.Favorite, null, tint = Color.White)
+                    Text("Liked Songs", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                    Text("${liked.size} songs", color = Color(0xFFD6E2FF)) }
+            }
+            Row(Modifier.padding(20.dp,16.dp,20.dp,4.dp),verticalAlignment=Alignment.CenterVertically){
+                Text("Your Playlists",color=Color.White,fontSize=20.sp,fontWeight=FontWeight.Black,modifier=Modifier.weight(1f))
+                IconButton(onClick={ creating=true }){ Icon(Icons.Default.Add,"Create playlist",tint=Accent) }
             }
         }
-        Spacer(Modifier.height(14.dp))
-        Box(Modifier.padding(horizontal = 20.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp))
-            .background(Brush.linearGradient(listOf(Cobalt, Color(0xFF5B3DF0)))).padding(22.dp)) {
-            Column { Icon(Icons.Default.Favorite, null, tint = Color.White)
-                Text("Liked Songs", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
-                Text("${liked.size} songs", color = Color(0xFFD6E2FF)) }
-        }
-        Row(Modifier.padding(20.dp,16.dp,20.dp,4.dp),verticalAlignment=Alignment.CenterVertically){
-            Text("Your Playlists",color=Color.White,fontSize=20.sp,fontWeight=FontWeight.Black,modifier=Modifier.weight(1f))
-            IconButton(onClick={ creating=true }){ Icon(Icons.Default.Add,"Create playlist",tint=Accent) }
-        }
-        playlists.forEach { pl ->
+        items(playlists, key = { it.id }) { pl ->
             Row(Modifier.fillMaxWidth().clickable{ selected=pl }.padding(20.dp,10.dp),verticalAlignment=Alignment.CenterVertically){
                 Box(Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)).background(Cobalt.copy(.45f)),contentAlignment=Alignment.Center){ Icon(Icons.Default.QueueMusic,null,tint=Color.White) }
-                Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)){ Text(pl.name,color=Color.White,fontWeight=FontWeight.Bold); Text("${pl.tracks.size} songs",color=Muted,fontSize=12.sp) }
+                Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)){ Text(pl.name,color=Color.White,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis); Text("${pl.tracks.size} songs",color=Muted,fontSize=12.sp) }
                 IconButton(onClick={ onPlaylists(playlists.filter{it.id!=pl.id}) }){ Icon(Icons.Default.Delete,"Delete",tint=Muted) }
             }
         }
-        if (recent.isNotEmpty()) { SectionTitle("Recently Played"); TrackRow(recent,player) }
-        Spacer(Modifier.height(10.dp))
-        if (liked.isEmpty()) Text("Tap the heart on any song and it will live here.", color = Muted, modifier = Modifier.padding(20.dp))
-        else Box(Modifier.weight(1f)) { TrackList(liked, player) }
+        if (recent.isNotEmpty()) {
+            item { SectionTitle("Recently Played") }
+            item { TrackRow(recent,player) }
+        }
+        item { Spacer(Modifier.height(10.dp)) }
+        if (liked.isEmpty()) item {
+            Text("Tap the heart on any song and it will live here.", color = Muted, modifier = Modifier.padding(20.dp))
+        } else {
+            itemsIndexed(liked, key = { i, tr -> "liked#" + tr.id + "#" + i }) { i, _ ->
+                Box(Modifier.padding(horizontal = 16.dp)) { TrackListItem(liked, i, player) }
+            }
+        }
+        item { Spacer(Modifier.height(24.dp)) }
     }
     selected?.let { pl -> AlertDialog(onDismissRequest={selected=null},title={Text(pl.name)},
         text={ if(pl.tracks.isEmpty()) Text("No songs yet. Add songs from the player.") else Column{ pl.tracks.take(8).forEach{ Text(it.title,maxLines=1,overflow=TextOverflow.Ellipsis) } } },
@@ -871,30 +966,43 @@ object HomeCache {
             if (showLyrics) {
                 LyricsView(t, player.position, player.playing, Modifier.weight(1f)) { player.seek(it) }
             } else {
-                Spacer(Modifier.height(16.dp))
-                AnimatedContent(t, transitionSpec = {
-                    (fadeIn(tween(280)) + slideInHorizontally(tween(280)) { it / 3 }) togetherWith
-                    (fadeOut(tween(180)) + slideOutHorizontally(tween(280)) { -it / 3 })
-                }, label = "poster") { track ->
-                    AsyncImage(track.art, track.title,
-                        Modifier.fillMaxWidth().aspectRatio(1f)
-                            .graphicsLayer(scaleX = artScale, scaleY = artScale)
-                            .clip(RoundedCornerShape(28.dp))
-                            .shadow(24.dp, RoundedCornerShape(28.dp))
-                            .pointerInput(track.id) { var drag = 0f
-                                detectHorizontalDragGestures(onDragEnd = {
-                                    if (drag < -90) player.next() else if (drag > 90) player.prev(); drag = 0f
-                                }) { _, amount -> drag += amount } }
-                            .semantics { contentDescription = "Album artwork. Swipe left for next song, right for previous." },
-                        contentScale = ContentScale.Crop)
+                // Small/short screens: artwork is capped to the space
+                // actually available (reserving room for title/artist) and
+                // the middle section scrolls as a fallback, so the slider,
+                // controls and action row below are always reachable
+                // instead of being pushed off the bottom.
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                    val artSize = minOf(maxWidth, (maxHeight - 150.dp).coerceAtLeast(150.dp))
+                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally) {
+                        Spacer(Modifier.height(12.dp))
+                        AnimatedContent(t, transitionSpec = {
+                            (fadeIn(tween(280)) + slideInHorizontally(tween(280)) { it / 3 }) togetherWith
+                            (fadeOut(tween(180)) + slideOutHorizontally(tween(280)) { -it / 3 })
+                        }, label = "poster") { track ->
+                            AsyncImage(track.art, track.title,
+                                Modifier.size(artSize)
+                                    .graphicsLayer(scaleX = artScale, scaleY = artScale)
+                                    .clip(RoundedCornerShape(28.dp))
+                                    .shadow(24.dp, RoundedCornerShape(28.dp))
+                                    .pointerInput(track.id) { var drag = 0f
+                                        detectHorizontalDragGestures(onDragEnd = {
+                                            if (drag < -90) player.next() else if (drag > 90) player.prev(); drag = 0f
+                                        }) { _, amount -> drag += amount } }
+                                    .semantics { contentDescription = "Album artwork. Swipe left for next song, right for previous." },
+                                contentScale = ContentScale.Crop)
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Text("Swipe artwork to change song", color = Muted.copy(alpha = .75f), fontSize = 12.sp,
+                            modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                        Spacer(Modifier.height(16.dp))
+                        Text(t.title, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Black,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
+                        Text(t.artist, color = Muted, fontSize = 16.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(8.dp))
+                    }
                 }
-                Spacer(Modifier.height(10.dp))
-                Text("Swipe artwork to change song", color = Muted.copy(alpha = .75f), fontSize = 12.sp,
-                    modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                Spacer(Modifier.height(24.dp))
-                Text(t.title, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Black, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(t.artist, color = Muted, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.weight(1f))
             }
             val dur = if (player.duration > 0) player.duration else t.duration * 1000L
             var scrub by remember(t.id) { mutableStateOf<Float?>(null) }
@@ -921,8 +1029,11 @@ object HomeCache {
                     Icon(if (player.repeat == 2) Icons.Default.RepeatOne else Icons.Default.Repeat, "Repeat",
                         tint = if (player.repeat > 0) Accent else Color.White) }
             }
+            // Seven actions overflow very narrow screens; scroll instead
+            // of clipping the last icons.
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-                .background(Color.White.copy(alpha = .08f)).padding(vertical = 4.dp),
+                .background(Color.White.copy(alpha = .08f))
+                .horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly) {
                 IconButton(onClick = { onLike(t) }, modifier = Modifier.size(48.dp)) {
                     Icon(if (liked.any { it.id == t.id }) Icons.Default.Favorite else Icons.Default.FavoriteBorder, "Like", tint = Color.White) }
