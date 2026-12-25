@@ -80,6 +80,19 @@ var Card by mutableStateOf(Color(0xFF222422))
 /** Cleartext traffic is disabled; upgrade http stream/download URLs. */
 fun httpsUrl(u: String): String =
     if (u.startsWith("http://")) "https://" + u.removePrefix("http://") else u
+// Safe preference reads: a value stored by an older build with a
+// different type throws ClassCastException on read, which used to be
+// able to crash the app before the first frame. Every startup read
+// goes through these and falls back to the default instead.
+fun prefBool(ctx: Context, key: String, def: Boolean): Boolean =
+    try { ctx.getSharedPreferences("vibeify", 0).getBoolean(key, def) }
+    catch (e: Throwable) { def }
+fun prefInt(ctx: Context, key: String, def: Int): Int =
+    try { ctx.getSharedPreferences("vibeify", 0).getInt(key, def) }
+    catch (e: Throwable) { def }
+fun prefString(ctx: Context, key: String, def: String): String =
+    try { ctx.getSharedPreferences("vibeify", 0).getString(key, def) ?: def }
+    catch (e: Throwable) { def }
 var Muted by mutableStateOf(Color(0xFFB8BDB8))
 var Accent by mutableStateOf(Color(0xFF7FA6FF))
 /** Primary text on Bg/Card surfaces (white in dark, near-black in light). */
@@ -112,8 +125,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val actCtx = LocalContext.current
             var themeMode by remember { mutableStateOf(
-                actCtx.getSharedPreferences("vibeify", 0)
-                    .getString("themeMode", "Dark") ?: "Dark") }
+                prefString(actCtx, "themeMode", "Dark")) }
             val systemDark = isSystemInDarkTheme()
             val light = themeMode == "Light" ||
                 (themeMode == "System" && !systemDark)
@@ -150,29 +162,29 @@ class PlayerState(context: Context) {
     // notification / lock-screen Next button works in shuffle too.
     private var shuffleNext: Int? = null
     private var shuffleState by mutableStateOf(
-        ctx.getSharedPreferences("vibeify",0).getBoolean("shuffle", false))
+        prefBool(ctx, "shuffle", false))
     var shuffle: Boolean
         get() = shuffleState
         set(v) { shuffleState = v; ctx.getSharedPreferences("vibeify",0).edit().putBoolean("shuffle",v).apply()
             shuffleNext = if (v) pickShuffleNext() else null; preloadWindow(generation) }
     private var repeatState by mutableIntStateOf(
-        ctx.getSharedPreferences("vibeify",0).getInt("repeat", 0).coerceIn(0,2)) // 0 off, 1 all, 2 one
+        prefInt(ctx, "repeat", 0).coerceIn(0,2)) // 0 off, 1 all, 2 one
     var repeat: Int
         get() = repeatState
         set(v) { repeatState = v; ctx.getSharedPreferences("vibeify",0).edit().putInt("repeat",v).apply()
             if (v == 2) clearWindow() else preloadWindow(generation) }
     var sleepAt by mutableLongStateOf(0L)
-    var quality by mutableStateOf(ctx.getSharedPreferences("vibeify",0).getString("quality","High") ?: "High")
+    var quality by mutableStateOf(prefString(ctx, "quality", "High"))
     // Smart queue: when the queue ends, similar songs by the same artist
     // are added automatically so the music does not just stop.
     var autoplaySimilar by mutableStateOf(
-        ctx.getSharedPreferences("vibeify",0).getBoolean("autoplaySimilar", true))
+        prefBool(ctx, "autoplaySimilar", true))
     // Data saver: no next/previous preload, smaller song + artwork cache
     // and shorter buffer-ahead (PlaybackService / VibeifyApp read the same
     // preference at start). The HD stream itself is unchanged - the API
     // offers one HD stream, so this never claims a lower bitrate.
     var dataSaver by mutableStateOf(
-        ctx.getSharedPreferences("vibeify",0).getBoolean("dataSaver", false))
+        prefBool(ctx, "dataSaver", false))
     private var smartExtending = false
     var error by mutableStateOf<String?>(null)
     var onTrackStarted: ((Track) -> Unit)? = null
@@ -226,7 +238,7 @@ class PlayerState(context: Context) {
                 duration = restored[at].duration * 1000L
                 if (shuffle) shuffleNext = pickShuffleNext()
             }
-        } catch (e: Exception) { }
+        } catch (e: Throwable) { queue = emptyList(); index = -1 }
     }
     private fun persistQueue() {
         try {
@@ -242,6 +254,14 @@ class PlayerState(context: Context) {
 
     fun connect() {
         if (released || controller != null || connecting) return
+        // Binding the media service must never crash the app on open:
+        // any failure (including Errors from a stripped/missing class)
+        // leaves the player unbound and play() retries the bind on tap.
+        try { connectInner() } catch (e: Throwable) {
+            connecting = false
+            error = "Player could not start. Please tap a song to retry." }
+    }
+    private fun connectInner() {
         connecting = true
         val token = SessionToken(ctx, ComponentName(ctx, PlaybackService::class.java))
         val future = MediaController.Builder(ctx, token).buildAsync()
@@ -250,7 +270,7 @@ class PlayerState(context: Context) {
             // future.get() throws if the service connection failed; never let
             // that crash the app - show a message and allow a later retry.
             connecting = false
-            val c = try { future.get() } catch (e: Exception) {
+            val c = try { future.get() } catch (e: Throwable) {
                 error = "Player could not start. Please reopen the app."; null }
             if (c != null) {
                 controller = c
@@ -888,8 +908,14 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         // Cloud/migration failure = guest library, never a crash on open.
         try { Cloud.init(ctx); Cloud.user?.uid.also { migrateLegacyLibrary(ctx, it) } }
         catch (e: Throwable) { null } }
-    val player = remember { PlayerState(ctx).also {
-        try { it.connect() } catch (e: Throwable) { } } }
+    val player = remember { PlayerState(ctx) }
+    // Bind the media service shortly after the first frame instead of
+    // during first composition, so a slow/failing service start can
+    // never block or crash the app opening. Tapping a song before
+    // this fires still binds immediately via play()/toggle().
+    LaunchedEffect(player) {
+        delay(2000)
+        try { player.connect() } catch (e: Throwable) { } }
     DisposableEffect(player) { onDispose { player.release() } }
     var libraryScope by remember { mutableStateOf(initialUid ?: "guest") }
     var recent by remember { mutableStateOf(loadTracks(ctx, "recent", initialUid ?: "guest")) }
@@ -993,8 +1019,8 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             // The once-a-day date is written only when the popup is
             // dismissed (see dismissUpdate), never before it is seen.
             if ((v.versionCode ?: 0) > BuildConfig.VERSION_CODE &&
-                prefs.getString("updatePopupDate", "") != today) update = v
-        } catch (e: Exception) { }
+                prefString(ctx, "updatePopupDate", "") != today) update = v
+        } catch (e: Throwable) { }
     }
     fun dismissUpdate() {
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
@@ -1185,7 +1211,7 @@ object HomeCache {
                 sections = out
                 fetchedAt = prefs.getLong("homeCacheAt", 0L)
             }
-        } catch (e: Exception) { }
+        } catch (e: Throwable) { sections = emptyMap() }
     }
     fun save(ctx: Context) {
         try {
@@ -1225,7 +1251,11 @@ object HomeCache {
             "Romantic" to "romantic hindi songs", "Punjabi Hits" to "punjabi songs",
             "English" to "english songs", "New Releases" to "new hindi songs")
         coroutineScope { queries.forEach { (title, q) -> launch(Dispatchers.IO) {
-            var tracks = Api.search(q); if (tracks.isEmpty()) tracks = Api.search("hindi songs")
+            // A provider/engine Error must empty this section, never
+            // crash Home through the LaunchedEffect coroutine.
+            var tracks = try { Api.search(q) } catch (e: Throwable) { emptyList() }
+            if (tracks.isEmpty()) tracks =
+                try { Api.search("hindi songs") } catch (e: Throwable) { emptyList() }
             withContext(Dispatchers.Main) {
                 if (tracks.isNotEmpty()) { fresh = fresh + (title to tracks); sections = fresh; loaded++ } }
         } } }
@@ -1243,13 +1273,13 @@ object HomeCache {
     // Artwork prefetch (bounded, skipped in data saver): warm Coil's cache
     // for the first rows so scrolling Home does not pop images in late.
     LaunchedEffect(sections, player.dataSaver) {
-        if (!player.dataSaver && sections.isNotEmpty()) {
+        if (!player.dataSaver && sections.isNotEmpty()) try {
             val loader = Coil.imageLoader(ctx)
             sections.values.flatten().distinctBy { it.id }.take(24).forEach { t ->
                 if (t.art.isNotBlank()) loader.enqueue(
                     ImageRequest.Builder(ctx).data(t.art).build())
             }
-        }
+        } catch (e: Throwable) { }
     }
     // Personalised rows from the hybrid engine (Recommend.kt):
     // content-based taste + on-device collaborative co-occurrence +
@@ -1259,12 +1289,10 @@ object HomeCache {
     // stay internal: TrackRow's subtitle slot shows the artist, and
     // replacing it would be a redesign.
     val searchHistory = remember(scope) {
-        (ctx.getSharedPreferences("vibeify", 0)
-            .getString("searchHistory:$scope", "") ?: "")
+        prefString(ctx, "searchHistory:$scope", "")
             .split("\n").filter { it.isNotBlank() } }
     val followedArtists = remember(scope) {
-        (ctx.getSharedPreferences("vibeify", 0)
-            .getString("followedArtists:$scope", "") ?: "")
+        prefString(ctx, "followedArtists:$scope", "")
             .split("\n").filter { it.isNotBlank() } }
     val reco = remember(sections, recent, liked, playlists,
         followedArtists, searchHistory, recoSignals) {
@@ -1276,7 +1304,7 @@ object HomeCache {
                 playlists = playlists, followedArtists = followedArtists,
                 searchHistory = searchHistory, signals = recoSignals,
                 hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Diagnostics.event("recommend_failed")
             Recommend.HomeRows(emptyList(), emptyList(), personalized = false)
         } }
