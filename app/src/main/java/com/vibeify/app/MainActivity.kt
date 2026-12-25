@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -987,14 +988,25 @@ object HomeCache {
     var showAdd by remember { mutableStateOf(false) }
     val artScale by animateFloatAsState(if (player.playing) 1f else .94f, tween(450), label="art")
     Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding().navigationBarsPadding()) {
+        // Apple Music style: in lyrics mode the artwork bleeds across the
+        // whole screen behind the words - no card, no box, no border.
+        if (showLyrics) AsyncImage(t.art, null, Modifier.fillMaxSize(),
+            contentScale = ContentScale.Crop, alpha = .38f)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
-            listOf(Cobalt.copy(alpha = .55f), Color(0xFF10182E), Bg))))
-        Column(Modifier.fillMaxSize().padding(24.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (showLyrics) listOf(Color.Black.copy(alpha = .62f), Color.Black.copy(alpha = .82f), Bg.copy(alpha = .96f))
+            else listOf(Cobalt.copy(alpha = .55f), Color(0xFF10182E), Bg))))
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(16.dp, 12.dp, 16.dp, 0.dp),
+                verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) { Icon(Icons.Default.KeyboardArrowDown, "Close", tint = Color.White) }
                 Image(painterResource(R.drawable.logo), "VIBEIFY logo", Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)), contentScale = ContentScale.Crop)
                 Spacer(Modifier.width(10.dp))
-                Text("NOW PLAYING", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Column(Modifier.weight(1f)) {
+                    Text(if (showLyrics) t.title else "NOW PLAYING", color = Color.White,
+                        fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (showLyrics) Text(t.artist, color = Muted, fontSize = 12.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 IconButton(onClick = { showLyrics = !showLyrics }) {
                     Icon(Icons.Default.Lyrics, "Lyrics", tint = if (showLyrics) Accent else Color.White) }
             }
@@ -1006,7 +1018,7 @@ object HomeCache {
                 // the middle section scrolls as a fallback, so the slider,
                 // controls and action row below are always reachable
                 // instead of being pushed off the bottom.
-                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 24.dp)) {
                     val artSize = minOf(maxWidth, (maxHeight - 150.dp).coerceAtLeast(150.dp))
                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                         horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1039,6 +1051,7 @@ object HomeCache {
                     }
                 }
             }
+            Column(Modifier.fillMaxWidth().padding(24.dp, 0.dp, 24.dp, 16.dp)) {
             player.error?.let { msg ->
                 Text(msg, color = Color(0xFFFFB4A2), fontSize = 13.sp, maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -1072,8 +1085,9 @@ object HomeCache {
                         tint = if (player.repeat > 0) Accent else Color.White) }
             }
             // Seven actions overflow very narrow screens; scroll instead
-            // of clipping the last icons.
-            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+            // of clipping the last icons. Hidden in lyrics mode so the
+            // words get the full screen, like Apple Music.
+            if (!showLyrics) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
                 .background(Color.White.copy(alpha = .08f))
                 .horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -1085,6 +1099,7 @@ object HomeCache {
                 IconButton(onClick = { showSleep = true }) { Icon(Icons.Default.Bedtime, "Sleep timer", tint = if (player.sleepAt>0) Accent else Color.White) }
                 IconButton(onClick = { showQuality = true }) { Icon(Icons.Default.HighQuality, "Quality", tint = Color.White) }
                 IconButton(onClick = { showLyrics = !showLyrics }) { Icon(Icons.Default.Lyrics, "Lyrics", tint = if (showLyrics) Accent else Color.White) }
+            }
             }
         }
     }
@@ -1111,16 +1126,17 @@ object HomeCache {
         confirmButton={ TextButton(onClick={showAdd=false}){Text("Close")} })
 }
 
-// Apple Music-style synced lyrics: big bold lines, word-by-word light sweep
-// that stays slightly BEHIND the vocal (never ahead), spring auto-scroll
-// keeping the active line centred, blurred artwork bleed, tap line to seek.
+// Apple Music-style synced lyrics, full screen: no card or box, the words
+// sit directly on the blurred artwork bleed. Big bold lines, word-by-word
+// light sweep slightly BEHIND the vocal (never ahead), the active line
+// locked to the vertical centre by auto-scroll, tap a line to seek.
 @Composable fun LyricsView(track: Track, position: Long, playing: Boolean, modifier: Modifier, onSeek: (Long) -> Unit) {
     var result by remember(track.id) { mutableStateOf<Api.LyricsResult?>(null) }
     var offsetMs by remember(track.id) { mutableLongStateOf(0L) }
     LaunchedEffect(track.id) { result = try { withContext(Dispatchers.IO) { Api.lyrics(track) } } catch (e: Exception) { Api.LyricsResult() } }
     val lines = result?.lines ?: emptyList()
     val synced = result?.synced == true
-    // Smooth local clock: player position only ticks every 250ms, so
+    // Smooth local clock: player position only ticks every 500ms, so
     // interpolate at ~30fps between ticks and re-anchor on each tick.
     var displayPos by remember(track.id) { mutableLongStateOf(position) }
     LaunchedEffect(position) { if (kotlin.math.abs(position - displayPos) > 120) displayPos = position }
@@ -1134,60 +1150,63 @@ object HomeCache {
         if (!synced) -1 else { var idx = -1
             for (i in lines.indices) { if (lines[i].timeMs <= effective) idx = i else break }; idx }
     }
-    val listState = rememberLazyListState()
+    // Fresh scroll state per song, so a new track never opens mid-list.
+    val listState = remember(track.id) { LazyListState() }
     var userScrollAt by remember(track.id) { mutableLongStateOf(0L) }
+    // Only a real finger drag pauses auto-scroll. The old code watched
+    // isScrollInProgress, which the programmatic animateScrollToItem also
+    // sets - so every auto-scroll suppressed the next lines for 4 seconds
+    // and the lyrics appeared to not scroll at all.
     LaunchedEffect(listState) {
-        snapshotFlow { listState.isScrollInProgress }.collect { if (it) userScrollAt = System.currentTimeMillis() }
-    }
-    LaunchedEffect(active, lines.size) {
-        if (active >= 0 && System.currentTimeMillis() - userScrollAt > 4000) {
-            // Keep the active (flashing) line locked to the middle: offset by
-            // half the viewport minus half the line's measured height.
-            // Two passes: when the line is not yet visible its height is only
-            // a guess, which left wrapped lines sitting below centre. After
-            // the first scroll the real height is measured and corrected.
-            repeat(2) {
-                val info = listState.layoutInfo
-                val viewport = info.viewportSize.height
-                if (viewport <= 0) { delay(50); return@repeat }
-                val item = info.visibleItemsInfo.firstOrNull { it.index == active }
-                val itemH = item?.size ?: 120
-                val desiredTop = viewport / 2 - itemH / 2
-                val cur = item?.offset
-                if (cur != null && kotlin.math.abs(cur - desiredTop) <= 2) return@LaunchedEffect
-                // Snap if far (seek / new song), smooth-scroll if close.
-                if (cur == null || kotlin.math.abs(cur - desiredTop) > viewport)
-                    listState.scrollToItem(active, -desiredTop)
-                else listState.animateScrollToItem(active, -desiredTop)
-            }
+        listState.interactionSource.interactions.collect {
+            if (it is DragInteraction.Start) userScrollAt = System.currentTimeMillis()
         }
     }
-    Box(modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))) {
-        AsyncImage(track.art, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop, alpha = .28f)
-        Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-            listOf(Cobalt.copy(alpha = .45f), Color.Black.copy(alpha = .78f), Bg.copy(alpha = .95f)))))
-        Column(Modifier.fillMaxSize()) {
-            Row(Modifier.fillMaxWidth().padding(18.dp, 12.dp, 18.dp, 0.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Lyrics", color = Color.White, fontWeight = FontWeight.Black, fontSize = 18.sp,
-                    modifier = Modifier.weight(1f))
-                if (synced) {
-                    TextButton(onClick = { offsetMs -= 250 }) { Text("-0.25s", color = Accent, fontSize = 12.sp) }
-                    TextButton(onClick = { offsetMs += 250 }) { Text("+0.25s", color = Accent, fontSize = 12.sp) }
-                }
-            }
-            result?.source?.let { src ->
-                Text(if (synced) "Synced lyrics via $src" else "Plain lyrics via $src",
-                    color = Color.White.copy(alpha = .55f), fontSize = 11.sp,
-                    modifier = Modifier.padding(horizontal = 18.dp))
-            }
-            when {
-                result == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = Accent) }
-                lines.isEmpty() -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Text("Lyrics are not available for this song.", color = Muted) }
-                else -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(22.dp, 260.dp, 22.dp, 260.dp)) {
-                    itemsIndexed(lines) { i, line ->
+    LaunchedEffect(active, lines.size, synced) {
+        if (!synced || lines.isEmpty()) return@LaunchedEffect
+        // Before the first line starts, centre the first line.
+        val target = maxOf(active, 0)
+        // If the user just dragged, wait out the pause, then resume -
+        // re-checking in case they drag again while we wait.
+        while (true) {
+            val wait = 3500 - (System.currentTimeMillis() - userScrollAt)
+            if (userScrollAt == 0L || wait <= 0) break
+            delay(wait)
+        }
+        // Keep the active (flashing) line locked to the middle: offset by
+        // half the viewport minus half the line's measured height. Two
+        // passes: when the line is not yet visible its height is only a
+        // guess, which left wrapped lines sitting below centre; after the
+        // first scroll the real height is measured and corrected.
+        repeat(2) {
+            val info = listState.layoutInfo
+            val viewport = info.viewportSize.height
+            if (viewport <= 0) { delay(50); return@repeat }
+            val item = info.visibleItemsInfo.firstOrNull { it.index == target }
+            val itemH = item?.size ?: 120
+            val desiredTop = viewport / 2 - itemH / 2
+            val cur = item?.offset
+            if (cur != null && kotlin.math.abs(cur - desiredTop) <= 2) return@LaunchedEffect
+            // Snap if far (seek / new song / first open), smooth if close.
+            if (cur == null || kotlin.math.abs(cur - desiredTop) > viewport)
+                listState.scrollToItem(target, -desiredTop)
+            else listState.animateScrollToItem(target, -desiredTop)
+        }
+    }
+    Box(modifier.fillMaxWidth()) {
+        when {
+            result == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Accent) }
+            lines.isEmpty() -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Text("Lyrics are not available for this song.", color = Muted) }
+            else -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                // Half-viewport padding top and bottom, so even the first
+                // and last lines can sit exactly in the centre.
+                val centrePad = maxHeight / 2
+                LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(28.dp, if (synced) centrePad else 24.dp,
+                        28.dp, if (synced) centrePad else 120.dp)) {
+                    itemsIndexed(lines, key = { i, line -> "$i-${line.timeMs}" }) { i, line ->
                         val dist = if (active < 0) 1 else kotlin.math.abs(i - active)
                         val nextTime = lines.getOrNull(i + 1)?.timeMs
                             ?: maxOf(line.timeMs + 4000, track.duration * 1000L)
@@ -1202,6 +1221,24 @@ object HomeCache {
                             if (line.timeMs >= 0) { userScrollAt = 0; onSeek(line.timeMs) }
                         }
                     }
+                    result?.source?.let { src ->
+                        item {
+                            Text(if (synced) "Synced lyrics via $src" else "Plain lyrics via $src",
+                                color = Color.White.copy(alpha = .45f), fontSize = 11.sp,
+                                modifier = Modifier.padding(top = 28.dp))
+                        }
+                    }
+                }
+                // Soft fade at both edges so lines melt into the artwork
+                // instead of cutting off hard, like Apple Music.
+                Box(Modifier.fillMaxWidth().height(64.dp).align(Alignment.TopCenter)
+                    .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .55f), Color.Transparent))))
+                Box(Modifier.fillMaxWidth().height(64.dp).align(Alignment.BottomCenter)
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .55f)))))
+                if (synced) Row(Modifier.align(Alignment.TopEnd).padding(12.dp, 4.dp)
+                    .clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = .10f))) {
+                    TextButton(onClick = { offsetMs -= 250 }) { Text("-0.25s", color = Accent, fontSize = 12.sp) }
+                    TextButton(onClick = { offsetMs += 250 }) { Text("+0.25s", color = Accent, fontSize = 12.sp) }
                 }
             }
         }
@@ -1210,8 +1247,9 @@ object HomeCache {
 
 @Composable fun LyricsLine(text: String, isActive: Boolean, isPast: Boolean, distance: Int,
     progress: Float, onTap: () -> Unit) {
-    val scale by animateFloatAsState(when { isActive -> 1f; distance == 1 -> .97f; else -> .94f },
-        spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow), label = "lyrScale")
+    // No scale animation: shrinking inactive lines made the block look
+    // uneven and shifted text while scrolling. Apple Music uses opacity
+    // and weight of colour only, so the layout never moves.
     val words = remember(text) { text.split(Regex("\\s+")).filter { it.isNotBlank() } }
     // Syllable-weighted word timing: vowel clusters + Devanagari matras,
     // sweep covers ~90% of the line span, last word holds longer.
@@ -1230,24 +1268,24 @@ object HomeCache {
             val start = starts.getOrElse(wi) { 0f }
             val end = starts.getOrElse(wi + 1) { 0.9f }
             val color = when {
-                !isActive -> Color.White.copy(alpha = when { isPast -> .30f; distance == 1 -> .55f; else -> .38f })
+                !isActive -> Color.White.copy(alpha = when { isPast -> .28f; distance == 1 -> .52f; else -> .36f })
                 progress >= end -> Color.White
-                progress >= start -> Color.White // current word: pure bright + glow below
-                else -> Color.White.copy(alpha = .45f)
+                progress >= start -> Color.White // current word: pure bright
+                else -> Color.White.copy(alpha = .42f)
             }
             val glow = isActive && progress >= start && progress < end
             withStyle(SpanStyle(color = color,
-                shadow = if (glow) Shadow(Accent.copy(alpha = .9f), Offset(0f, 0f), 28f) else null)) {
+                shadow = if (glow) Shadow(Color.White.copy(alpha = .55f), Offset(0f, 0f), 24f) else null)) {
                 append(word)
             }
             if (wi < words.lastIndex) append(" ")
         }
     }
-    Text(annotated, fontSize = 30.sp, fontWeight = FontWeight.Black, lineHeight = 38.sp,
+    Text(annotated, fontSize = 31.sp, fontWeight = FontWeight.Black, lineHeight = 39.sp,
+        letterSpacing = (-0.5).sp,
         modifier = Modifier.fillMaxWidth()
-            .graphicsLayer(scaleX = scale, scaleY = scale, transformOrigin = TransformOrigin(0f, .5f))
             .clickable { onTap() }
-            .padding(vertical = 11.dp))
+            .padding(vertical = 12.dp))
 }
 
 @Composable fun MaintenanceScreen(onLogin: () -> Unit = {}) {
