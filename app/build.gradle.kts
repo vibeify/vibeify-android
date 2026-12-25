@@ -10,8 +10,8 @@ android {
         applicationId = "com.vibeify.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 19
-        versionName = "5.4"
+        versionCode = 20
+        versionName = "5.5"
     }
     signingConfigs {
     create("release") {
