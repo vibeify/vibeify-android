@@ -207,7 +207,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             val v = withContext(Dispatchers.IO) { Api.version.get() }
             val prefs = ctx.getSharedPreferences("vibeify", 0)
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            if (v.versionCode > 8 && prefs.getString("updatePopupDate", "") != today) {
+            if (v.versionCode > 9 && prefs.getString("updatePopupDate", "") != today) {
                 prefs.edit().putString("updatePopupDate", today).apply(); update = v
             }
         } catch (e: Exception) { }
