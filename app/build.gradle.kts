@@ -10,8 +10,8 @@ android {
         applicationId = "com.vibeify.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 8
-        versionName = "4.3"
+        versionCode = 9
+        versionName = "4.4"
     }
     buildTypes {
         release { isMinifyEnabled = true; isShrinkResources = true; signingConfig = signingConfigs.getByName("debug")
