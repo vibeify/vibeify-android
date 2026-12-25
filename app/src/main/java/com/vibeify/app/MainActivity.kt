@@ -78,11 +78,11 @@ class PlayerState(context: Context) {
     private var shuffleState by mutableStateOf(false)
     var shuffle: Boolean
         get() = shuffleState
-        set(v) { shuffleState = v; if (v) clearPreloaded() else preloadNext(generation) }
+        set(v) { shuffleState = v; if (v) clearWindow() else preloadWindow(generation) }
     private var repeatState by mutableIntStateOf(0) // 0 off, 1 all, 2 one
     var repeat: Int
         get() = repeatState
-        set(v) { repeatState = v; if (v == 2) clearPreloaded() else preloadNext(generation) }
+        set(v) { repeatState = v; if (v == 2) clearWindow() else preloadWindow(generation) }
     var sleepAt by mutableLongStateOf(0L)
     var quality by mutableStateOf(ctx.getSharedPreferences("vibeify",0).getString("quality","High") ?: "High")
     var error by mutableStateOf<String?>(null)
@@ -92,10 +92,16 @@ class PlayerState(context: Context) {
     private var connecting = false
     private var released = false
     private var controllerFuture: ListenableFuture<MediaController>? = null
-    // Index of the next track already appended to the MediaSession queue
-    // (current + next window), or null when only the current track is loaded.
-    private var preloadedIndex: Int? = null
-    private var preloadToken = 0
+    // Queue indices already loaded into the MediaSession, parallel to the
+    // player's media items: a previous + current + next window, so the
+    // notification / lock screen / Bluetooth previous and next buttons
+    // both work and autoplay survives the Activity. Shuffle (random pick)
+    // and repeat-one keep a single item and advance from the UI instead.
+    private var windowIndices: List<Int> = emptyList()
+    private var windowToken = 0
+    // True while the window itself is being edited, so item-shift callbacks
+    // from adding/removing neighbours are not mistaken for a track change.
+    private var windowEditing = false
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val current: Track? get() = queue.getOrNull(index)
 
@@ -139,7 +145,7 @@ class PlayerState(context: Context) {
     /** Disconnect this controller and stop the poller. Playback in the
      *  service is not stopped; a fresh PlayerState reconnects to it. */
     fun release() {
-        if (released) return; released = true; generation++; preloadToken++
+        if (released) return; released = true; generation++; windowToken++
         try { controllerFuture?.let { MediaController.releaseFuture(it) } } catch (e: Exception) { }
         controllerFuture = null; controller = null; scope.cancel()
     }
@@ -153,57 +159,131 @@ class PlayerState(context: Context) {
         return MediaItem.Builder().setUri(url).setMediaId(t.id)
             .setCustomCacheKey(t.id).setMediaMetadata(meta.build()).build()
     }
-    // Next track that can be queued in the service ahead of time. Shuffle
+    // Neighbours that can be queued in the service ahead of time. Shuffle
     // (random pick) and repeat-one keep the old UI-driven advance instead.
     private fun nextIndexAfter(i: Int): Int? = when {
-        i < 0 || shuffle || repeat == 2 -> null
+        i < 0 || shuffle || repeat == 2 || queue.size <= 1 -> null
         i + 1 < queue.size -> i + 1
-        repeat == 1 && queue.isNotEmpty() -> 0
+        repeat == 1 -> 0
         else -> null
     }
-    private fun clearPreloaded() {
-        preloadedIndex = null; preloadToken++ // invalidate any in-flight preload
-        try { controller?.let { if (it.mediaItemCount > 1) it.removeMediaItem(1) } }
-        catch (e: Exception) { }
+    private fun prevIndexBefore(i: Int): Int? = when {
+        i < 0 || shuffle || repeat == 2 || queue.size <= 1 -> null
+        i > 0 -> i - 1
+        repeat == 1 -> queue.lastIndex
+        else -> null
     }
-    /** Append the next track to the session queue so notification/Bluetooth
-     *  next works and autoplay survives the Activity. Any failure simply
-     *  leaves the old single-item behaviour (UI advance on STATE_ENDED). */
-    private fun preloadNext(gen: Int) {
+    /** Drop every loaded item except the playing one. */
+    private fun clearWindow() {
+        windowToken++ // invalidate any in-flight preload
+        val wasEditing = windowEditing; windowEditing = true
+        try {
+            controller?.let { c ->
+                val cur = c.currentMediaItemIndex
+                if (cur >= 0) {
+                    if (c.mediaItemCount > cur + 1) c.removeMediaItems(cur + 1, c.mediaItemCount)
+                    if (cur > 0) c.removeMediaItems(0, cur)
+                }
+            }
+        } catch (e: Exception) { } finally { windowEditing = wasEditing }
+        windowIndices = if (index >= 0) listOf(index) else emptyList()
+    }
+    /** Keep only previous/current/next and only while they still match the
+     *  expected neighbours (queue edited, repeat toggled, track changed).
+     *  Returns false when the player state cannot be trusted as a window. */
+    private fun pruneWindow(c: MediaController): Boolean {
+        val wasEditing = windowEditing; windowEditing = true
+        try { return pruneWindowInner(c) } finally { windowEditing = wasEditing }
+    }
+    private fun pruneWindowInner(c: MediaController): Boolean {
+        if (c.mediaItemCount != windowIndices.size) { clearWindow(); return false }
+        val curPos = c.currentMediaItemIndex
+        if (curPos !in windowIndices.indices || windowIndices[curPos] != index) {
+            clearWindow(); return false
+        }
+        while (c.mediaItemCount > c.currentMediaItemIndex + 2) {
+            c.removeMediaItem(c.mediaItemCount - 1); windowIndices = windowIndices.dropLast(1)
+        }
+        while (c.currentMediaItemIndex > 1) {
+            c.removeMediaItem(0); windowIndices = windowIndices.drop(1)
+        }
+        val cp = c.currentMediaItemIndex
+        if (cp + 1 < c.mediaItemCount && windowIndices.getOrNull(cp + 1) != nextIndexAfter(index)) {
+            c.removeMediaItem(cp + 1); windowIndices = windowIndices.filterIndexed { j, _ -> j != cp + 1 }
+        }
+        if (cp - 1 >= 0 && windowIndices.getOrNull(cp - 1) != prevIndexBefore(index)) {
+            c.removeMediaItem(cp - 1); windowIndices = windowIndices.filterIndexed { j, _ -> j != cp - 1 }
+        }
+        return true
+    }
+    private fun windowNeighbour(c: MediaController, offset: Int): Int? =
+        windowIndices.getOrNull(c.currentMediaItemIndex + offset)
+    /** Load the previous and next tracks into the session queue around the
+     *  current one. Any failure simply leaves the single-item behaviour
+     *  (UI advance on STATE_ENDED / manual previous). */
+    private fun preloadWindow(gen: Int) {
         val c = controller ?: return
         if (released || c.playbackState == Player.STATE_ENDED) return
-        val ni = nextIndexAfter(index) ?: return
-        if (preloadedIndex == ni) return
-        val t = queue.getOrNull(ni) ?: return
-        val token = preloadToken
+        try { if (!pruneWindow(c)) { /* window reset to current only */ } }
+        catch (e: Exception) { return }
+        val prevI = prevIndexBefore(index)
+        // With two tracks on repeat-all, previous and next are the same
+        // track; keep only next rather than loading it on both sides.
+        val nextI = nextIndexAfter(index)
+        val needPrev = prevI != null && prevI != nextI &&
+            windowNeighbour(c, -1) != prevI
+        val needNext = nextI != null && windowNeighbour(c, 1) != nextI
+        if (!needPrev && !needNext) return
+        val prevTrack = if (needPrev) queue.getOrNull(prevI!!) else null
+        val nextTrack = if (needNext) queue.getOrNull(nextI!!) else null
+        val startIndex = index; val token = windowToken
         scope.launch {
-            val url = withContext(Dispatchers.IO) {
-                try { Api.saavn.stream(t.id).url } catch (e: Exception) { null } }
-            if (gen != generation || token != preloadToken || released) return@launch
-            if (url.isNullOrBlank() || !(url.startsWith("http://") || url.startsWith("https://")))
-                return@launch
+            suspend fun streamUrl(t: Track?): String? = t?.let {
+                withContext(Dispatchers.IO) {
+                    try { Api.saavn.stream(it.id).url } catch (e: Exception) { null } } }
+            val prevUrl = async { streamUrl(prevTrack) }
+            val nextUrl = async { streamUrl(nextTrack) }
+            val pu = prevUrl.await(); val nu = nextUrl.await()
+            if (gen != generation || token != windowToken || released) return@launch
+            if (index != startIndex || controller !== c) return@launch
+            fun valid(u: String?) = !u.isNullOrBlank() &&
+                (u.startsWith("http://") || u.startsWith("https://"))
+            windowEditing = true
             try {
-                if (controller === c && c.mediaItemCount == 1 &&
-                    c.currentMediaItem?.mediaId == current?.id &&
-                    nextIndexAfter(index) == ni) {
-                    c.addMediaItem(mediaItem(t, url)); preloadedIndex = ni
+                if (!pruneWindow(c)) return@launch
+                if (nextTrack != null && nextI != null && valid(nu) &&
+                    windowNeighbour(c, 1) != nextI && nextIndexAfter(index) == nextI) {
+                    c.addMediaItem(c.mediaItemCount, mediaItem(nextTrack, nu!!))
+                    windowIndices = windowIndices + nextI
                 }
-            } catch (e: Exception) { }
+                if (prevTrack != null && prevI != null && valid(pu) &&
+                    windowNeighbour(c, -1) != prevI && prevIndexBefore(index) == prevI) {
+                    // Inserting before the playing item does not interrupt it;
+                    // it only enables the previous button in the notification.
+                    c.addMediaItem(0, mediaItem(prevTrack, pu!!))
+                    windowIndices = listOf(prevI) + windowIndices
+                }
+            } catch (e: Exception) { } finally { windowEditing = false }
         }
     }
-    // The service moved to the preloaded next track (autoplay, notification
-    // or Bluetooth next): sync UI state and queue the following track.
+    // The service moved within the window (autoplay, notification or
+    // Bluetooth previous/next): sync UI state and refill the window.
+    // The player's item position maps through windowIndices, so duplicate
+    // track ids in one queue still resolve to the right queue entry.
     private fun onTransitionTo(item: MediaItem?, reason: Int) {
+        if (windowEditing) return
         if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
             reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) return
-        val ni = preloadedIndex ?: return
+        val c = controller ?: return
+        val ni = windowIndices.getOrNull(c.currentMediaItemIndex) ?: return
+        if (ni == index) return
         val t = queue.getOrNull(ni) ?: return
         if (item?.mediaId != t.id) return
-        preloadedIndex = null; index = ni; loading = false
+        index = ni; loading = false
         error = null; consecutiveFailures = 0
         val gen = ++generation
         try { onTrackStarted?.invoke(t) } catch (e: Exception) { }
-        preloadNext(gen)
+        preloadWindow(gen)
     }
     fun play(list: List<Track>, i: Int) {
         if (list.isEmpty() || i !in list.indices) return
@@ -232,10 +312,11 @@ class PlayerState(context: Context) {
                 return@launch
             }
             try {
-                clearPreloaded()
-                c.setMediaItem(mediaItem(t, url)); c.prepare(); c.play()
+                windowToken++ // cancel preloads for the previous track
+                c.setMediaItem(mediaItem(t, url)); windowIndices = listOf(index)
+                c.prepare(); c.play()
                 try { onTrackStarted?.invoke(t) } catch (e: Exception) { }
-                preloadNext(gen)
+                preloadWindow(gen)
             } catch (e: Exception) {
                 error = "This song could not play. Please try another song."
             }
@@ -244,9 +325,9 @@ class PlayerState(context: Context) {
     fun toggle() { controller?.let { if (it.isPlaying) it.pause() else it.play() } }
     fun next(auto: Boolean = false) {
         if (auto && repeat == 2) { controller?.seekTo(0); controller?.play(); return }
-        val c = controller; val ni = preloadedIndex
-        if (!auto && c != null && ni != null && ni == nextIndexAfter(index) &&
-            c.hasNextMediaItem()) {
+        val c = controller
+        if (!auto && c != null && windowNeighbour(c, 1) != null &&
+            windowNeighbour(c, 1) == nextIndexAfter(index) && c.hasNextMediaItem()) {
             try { c.seekToNextMediaItem(); c.play(); return } catch (e: Exception) { }
         }
         advance()
@@ -261,7 +342,7 @@ class PlayerState(context: Context) {
         }; startCurrent()
     }
     fun playAt(i: Int) { if (i in queue.indices) { index = i; startCurrent() } }
-    fun removeAt(i: Int) { if (i in queue.indices && i != index) { queue = queue.filterIndexed { j,_ -> j != i }; if (i < index) index--; clearPreloaded(); preloadNext(generation) } }
+    fun removeAt(i: Int) { if (i in queue.indices && i != index) { queue = queue.filterIndexed { j,_ -> j != i }; if (i < index) index--; clearWindow(); preloadWindow(generation) } }
     fun updateQuality(q: String) { quality = q; ctx.getSharedPreferences("vibeify",0).edit().putString("quality",q).apply() }
     fun download(t: Track) {
         if (!Cloud.canDownload) return
@@ -279,64 +360,117 @@ class PlayerState(context: Context) {
             } catch (e: Exception) { error = "Download could not start." }
         }
     }
-    fun prev() { if (position > 3000) controller?.seekTo(0) else if (index > 0) { index--; startCurrent() } }
+    fun prev() {
+        if (position > 3000) { controller?.seekTo(0); return }
+        val c = controller; val pi = prevIndexBefore(index)
+        if (c != null && pi != null && windowNeighbour(c, -1) == pi &&
+            c.hasPreviousMediaItem()) {
+            try { c.seekToPreviousMediaItem(); c.play(); return } catch (e: Exception) { }
+        }
+        val target = pi ?: if (index > 0) index - 1 else return
+        index = target; startCurrent()
+    }
     fun seek(ms: Long) { controller?.seekTo(ms); position = ms }
 }
 
-fun loadLiked(ctx: Context): List<Track> = try {
-    val arr = JSONArray(ctx.getSharedPreferences("vibeify", 0).getString("liked", "[]"))
+// Local library is stored per account ("liked:<uid>", guest = "liked:guest")
+// so one account's songs can never appear in, or be pushed into, another
+// account. Sign-out switches the screen to the guest scope immediately.
+fun loadLiked(ctx: Context, scope: String): List<Track> = loadTracks(ctx, "liked", scope)
+fun saveLiked(ctx: Context, scope: String, list: List<Track>) = saveTracks(ctx, "liked", scope, list)
+fun loadTracks(ctx: Context, key: String, scope: String): List<Track> = try {
+    val arr = JSONArray(ctx.getSharedPreferences("vibeify", 0).getString("$key:$scope", "[]"))
     (0 until arr.length()).map { val o = arr.getJSONObject(it)
         Track(o.optString("id"), o.optString("title"), o.optString("artist"), o.optInt("duration"), o.optString("art")) }
 } catch (e: Exception) { emptyList() }
-fun saveLiked(ctx: Context, list: List<Track>) {
+fun saveTracks(ctx: Context, key: String, scope: String, list: List<Track>) {
     val arr = JSONArray(); list.forEach { arr.put(JSONObject().put("id", it.id).put("title", it.title)
         .put("artist", it.artist).put("duration", it.duration).put("art", it.art)) }
-    ctx.getSharedPreferences("vibeify", 0).edit().putString("liked", arr.toString()).apply()
+    ctx.getSharedPreferences("vibeify", 0).edit().putString("$key:$scope", arr.toString()).apply()
 }
-fun loadTracks(ctx: Context, key: String): List<Track> = try {
-    val arr = JSONArray(ctx.getSharedPreferences("vibeify", 0).getString(key, "[]"))
-    (0 until arr.length()).map { val o = arr.getJSONObject(it)
-        Track(o.optString("id"), o.optString("title"), o.optString("artist"), o.optInt("duration"), o.optString("art")) }
-} catch (e: Exception) { emptyList() }
-fun saveTracks(ctx: Context, key: String, list: List<Track>) {
-    val arr = JSONArray(); list.forEach { arr.put(JSONObject().put("id", it.id).put("title", it.title)
-        .put("artist", it.artist).put("duration", it.duration).put("art", it.art)) }
-    ctx.getSharedPreferences("vibeify", 0).edit().putString(key, arr.toString()).apply()
-}
-fun loadPlaylists(ctx: Context): List<Playlist> = try {
-    val arr = JSONArray(ctx.getSharedPreferences("vibeify",0).getString("playlists","[]"))
+fun loadPlaylists(ctx: Context, scope: String): List<Playlist> = try {
+    val arr = JSONArray(ctx.getSharedPreferences("vibeify",0).getString("playlists:$scope","[]"))
     (0 until arr.length()).map { val o=arr.getJSONObject(it); val ta=o.optJSONArray("tracks") ?: JSONArray()
         Playlist(o.optString("id"), o.optString("name"), o.optString("description"),
         (0 until ta.length()).map { val t=ta.getJSONObject(it); Track(t.optString("id"),t.optString("title"),t.optString("artist"),t.optInt("duration"),t.optString("art")) },
         o.optLong("createdAt")) }
 } catch (e: Exception) { emptyList() }
-fun savePlaylists(ctx: Context, list: List<Playlist>) {
+fun savePlaylists(ctx: Context, scope: String, list: List<Playlist>) {
     val arr=JSONArray(); list.forEach { p -> val ta=JSONArray(); p.tracks.forEach { ta.put(JSONObject().put("id",it.id).put("title",it.title).put("artist",it.artist).put("duration",it.duration).put("art",it.art)) }
         arr.put(JSONObject().put("id",p.id).put("name",p.name).put("description",p.description).put("createdAt",p.createdAt).put("tracks",ta)) }
-    ctx.getSharedPreferences("vibeify",0).edit().putString("playlists",arr.toString()).apply()
+    ctx.getSharedPreferences("vibeify",0).edit().putString("playlists:$scope",arr.toString()).apply()
+}
+/** One-time move of the old unscoped library into the scope of whoever is
+ *  signed in at upgrade time (guest when signed out), then delete the
+ *  unscoped copy so it can never leak into a later account. */
+fun migrateLegacyLibrary(ctx: Context, uid: String?) {
+    val prefs = ctx.getSharedPreferences("vibeify", 0)
+    val scope = uid ?: "guest"; val e = prefs.edit(); var changed = false
+    listOf("liked", "playlists", "recent", "searchHistory").forEach { key ->
+        val legacy = prefs.getString(key, null)
+        if (legacy != null) {
+            if (!prefs.contains("$key:$scope")) e.putString("$key:$scope", legacy)
+            e.remove(key); changed = true
+        }
+    }
+    if (changed) e.apply()
 }
 fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02d".format(s / 60, s % 60) }
 
 @Composable fun App() {
     val ctx = LocalContext.current
-    LaunchedEffect(Unit) { Cloud.init(ctx) }
+    // Cloud starts before the library loads so the first screen already
+    // shows the right account's scope (or guest), never a mixed copy.
+    val initialUid = remember { Cloud.init(ctx); Cloud.user?.uid.also { migrateLegacyLibrary(ctx, it) } }
     val player = remember { PlayerState(ctx).also { it.connect() } }
     DisposableEffect(player) { onDispose { player.release() } }
-    var recent by remember { mutableStateOf(loadTracks(ctx, "recent")) }
-    var playlists by remember { mutableStateOf(loadPlaylists(ctx)) }
+    var libraryScope by remember { mutableStateOf(initialUid ?: "guest") }
+    var recent by remember { mutableStateOf(loadTracks(ctx, "recent", initialUid ?: "guest")) }
+    var playlists by remember { mutableStateOf(loadPlaylists(ctx, initialUid ?: "guest")) }
     var showAuth by remember { mutableStateOf(false) }
-    var liked by remember { mutableStateOf(loadLiked(ctx)) }
-    val likedState = rememberUpdatedState(liked); val playlistsState = rememberUpdatedState(playlists); val recentState = rememberUpdatedState(recent)
+    var liked by remember { mutableStateOf(loadLiked(ctx, initialUid ?: "guest")) }
+    val likedState = rememberUpdatedState(liked); val playlistsState = rememberUpdatedState(playlists)
+    val recentState = rememberUpdatedState(recent); val scopeState = rememberUpdatedState(libraryScope)
+    fun scopeUid(scope: String = libraryScope): String? = scope.takeIf { it != "guest" }
     LaunchedEffect(player) { player.onTrackStarted = { t ->
         val nr = (listOf(t) + recentState.value.filter { it.id != t.id }).take(50); recent = nr
-        saveTracks(ctx, "recent", nr); Cloud.syncLibrary(likedState.value, playlistsState.value, nr) } }
+        saveTracks(ctx, "recent", scopeState.value, nr)
+        Cloud.syncLibrary(ctx, scopeUid(scopeState.value), likedState.value,
+            playlistsState.value, nr, setOf("recent")) } }
+    // Account isolation: whenever the signed-in account changes (sign-in,
+    // sign-out, direct switch) the previous library leaves the screen at
+    // once and only the new scope loads. The cloud copy then replaces
+    // clean sections exactly (deletions elsewhere stay deleted); sections
+    // changed on this device since the last confirmed push (dirty, for
+    // example an offline deletion) win and are flushed after the pull.
+    // Pushes before this first pull finishes are deferred inside Cloud.
     LaunchedEffect(Cloud.user?.uid) {
-        if (Cloud.user != null) Cloud.pullLibrary { cl, cp, cr ->
-            liked = (cl + liked).distinctBy { it.id }; saveLiked(ctx, liked)
-            playlists = (cp + playlists).distinctBy { it.id }; savePlaylists(ctx, playlists)
-            recent = (cr + recent).distinctBy { it.id }.take(50); saveTracks(ctx, "recent", recent)
-            Cloud.syncLibrary(liked, playlists, recent)
+        val uid = Cloud.user?.uid; val scope = uid ?: "guest"
+        if (scope != libraryScope) {
+            libraryScope = scope
+            liked = loadLiked(ctx, scope); playlists = loadPlaylists(ctx, scope)
+            recent = loadTracks(ctx, "recent", scope)
         }
+        if (uid != null) Cloud.pullLibrary(uid) { cl, cp, cr ->
+            if (Cloud.user?.uid != uid) return@pullLibrary
+            val dirty = Cloud.dirtySections(ctx, uid)
+            val ml = if ("liked" in dirty) likedState.value else cl
+            val mp = if ("playlists" in dirty) playlistsState.value else cp
+            val mr = (if ("recent" in dirty) recentState.value else cr).take(50)
+            liked = ml; saveLiked(ctx, scope, ml)
+            playlists = mp; savePlaylists(ctx, scope, mp)
+            recent = mr; saveTracks(ctx, "recent", scope, mr)
+            if (dirty.isNotEmpty()) Cloud.syncLibrary(ctx, uid, ml, mp, mr, dirty)
+        }
+    }
+    fun signOut() {
+        // Clear the account library from the screen first; only the guest
+        // scope is shown afterwards. The account copy stays stored under
+        // its own scope and in the cloud for its next sign-in.
+        libraryScope = "guest"
+        liked = loadLiked(ctx, "guest"); playlists = loadPlaylists(ctx, "guest")
+        recent = loadTracks(ctx, "recent", "guest")
+        Cloud.signOut()
     }
     var tab by remember { mutableIntStateOf(0) }
     var showPlayer by remember { mutableStateOf(false) }
@@ -344,12 +478,12 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     LaunchedEffect(Unit) {
         delay(1500)
         try {
-            val v = withContext(Dispatchers.IO) { Api.version.get() }
+            val v = withContext(Dispatchers.IO) { Api.version.get().safe() }
             val prefs = ctx.getSharedPreferences("vibeify", 0)
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
             // The once-a-day date is written only when the popup is
             // dismissed (see dismissUpdate), never before it is seen.
-            if (v.versionCode > BuildConfig.VERSION_CODE &&
+            if ((v.versionCode ?: 0) > BuildConfig.VERSION_CODE &&
                 prefs.getString("updatePopupDate", "") != today) update = v
         } catch (e: Exception) { }
     }
@@ -361,7 +495,12 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     }
     fun toggleLike(t: Track) {
         liked = if (liked.any { it.id == t.id }) liked.filter { it.id != t.id } else listOf(t) + liked
-        saveLiked(ctx, liked); Cloud.syncLibrary(liked, playlists, recent)
+        saveLiked(ctx, libraryScope, liked)
+        Cloud.syncLibrary(ctx, scopeUid(), liked, playlists, recent, setOf("liked"))
+    }
+    fun updatePlaylists(it: List<Playlist>) {
+        playlists = it; savePlaylists(ctx, libraryScope, it)
+        Cloud.syncLibrary(ctx, scopeUid(), liked, it, recent, setOf("playlists"))
     }
     Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
         Column(Modifier.fillMaxSize()) {
@@ -370,12 +509,20 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 else AnimatedContent(tab, transitionSpec = { fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it/8 } togetherWith fadeOut(tween(160)) }, label = "tab") { t ->
                     when (t) {
                         0 -> HomeScreen(player, recent)
-                        1 -> SearchScreen(player)
+                        1 -> SearchScreen(player, libraryScope)
                         2 -> DiscoverScreen(player)
                         else -> LibraryScreen(player, liked, recent, playlists,
-                            onPlaylists = { playlists = it; savePlaylists(ctx,it); Cloud.syncLibrary(liked,it,recent) },
-                            onAuth = { showAuth = true })
+                            onPlaylists = { updatePlaylists(it) },
+                            onAuth = { showAuth = true }, onSignOut = { signOut() })
                     }
+                }
+            }
+            Cloud.syncError?.let { msg ->
+                Row(Modifier.fillMaxWidth().padding(12.dp, 6.dp).clip(RoundedCornerShape(16.dp))
+                    .background(Card).padding(14.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(msg, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    IconButton(onClick = { Cloud.clearSyncError() }) {
+                        Icon(Icons.Default.Close, "Dismiss", tint = Muted) }
                 }
             }
             if (player.current != null) MiniPlayer(player, liked, { toggleLike(it) }) { showPlayer = true }
@@ -391,7 +538,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             }
         }
         AnimatedVisibility(showPlayer && player.current != null, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
-            FullPlayer(player, liked, { toggleLike(it) }, playlists, { playlists = it; savePlaylists(ctx,it); Cloud.syncLibrary(liked,it,recent) }) { showPlayer = false }
+            FullPlayer(player, liked, { toggleLike(it) }, playlists, { updatePlaylists(it) }) { showPlayer = false }
         }
         if (showAuth) AuthDialog { showAuth = false }
         update?.let { v ->
@@ -420,18 +567,35 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     }
 }
 
+// Home sections survive tab switches (the screen itself does not) and are
+// reused for 10 minutes instead of refetching five searches on every visit.
+object HomeCache {
+    var sections: Map<String, List<Track>> = emptyMap()
+    var fetchedAt: Long = 0L
+    const val TTL_MS: Long = 10 * 60 * 1000L
+}
+
 @Composable fun HomeScreen(player: PlayerState, recent: List<Track> = emptyList()) {
-    var sections by remember { mutableStateOf<Map<String, List<Track>>>(emptyMap()) }
-    var loading by remember { mutableStateOf(true) }
+    var sections by remember { mutableStateOf(HomeCache.sections) }
+    var loading by remember { mutableStateOf(HomeCache.sections.isEmpty()) }
     var retry by remember { mutableIntStateOf(0) }
     LaunchedEffect(retry) {
-        loading = true; sections = emptyMap()
+        if (retry == 0 && HomeCache.sections.isNotEmpty() &&
+            System.currentTimeMillis() - HomeCache.fetchedAt < HomeCache.TTL_MS) {
+            sections = HomeCache.sections; loading = false; return@LaunchedEffect
+        }
+        // Stale sections stay on screen while refreshing; a failed refresh
+        // keeps them instead of blanking Home.
+        loading = sections.isEmpty()
+        var fresh = sections; var loaded = 0
         val queries = linkedMapOf("Trending Music" to "arijit singh", "Romantic" to "romantic hindi songs",
             "Punjabi Hits" to "punjabi songs", "English" to "english songs", "New Releases" to "new hindi songs")
         coroutineScope { queries.forEach { (title, q) -> launch(Dispatchers.IO) {
             var tracks = Api.search(q); if (tracks.isEmpty()) tracks = Api.search("hindi songs")
-            withContext(Dispatchers.Main) { if (tracks.isNotEmpty()) sections = sections + (title to tracks) }
+            withContext(Dispatchers.Main) {
+                if (tracks.isNotEmpty()) { fresh = fresh + (title to tracks); sections = fresh; loaded++ } }
         } } }
+        if (loaded > 0) { HomeCache.sections = fresh; HomeCache.fetchedAt = System.currentTimeMillis() }
         loading = false
     }
     LazyColumn(Modifier.fillMaxSize()) {
@@ -531,18 +695,19 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     }
 }
 
-@Composable fun SearchScreen(player: PlayerState) {
+@Composable fun SearchScreen(player: PlayerState, scope: String = "guest") {
     var q by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Track>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     val ctx = LocalContext.current
-    var history by remember { mutableStateOf(ctx.getSharedPreferences("vibeify",0).getString("searchHistory","").orEmpty().split("\n").filter { it.isNotBlank() }) }
-    val scope = rememberCoroutineScope()
+    val historyKey = "searchHistory:$scope"
+    var history by remember(scope) { mutableStateOf((ctx.getSharedPreferences("vibeify",0).getString(historyKey,"") ?: "").split("\n").filter { it.isNotBlank() }) }
+    val uiScope = rememberCoroutineScope()
     var searchGen by remember { mutableIntStateOf(0) }
     fun go(query: String) { if (query.isBlank()) return; searching = true; val gen = ++searchGen
         history = (listOf(query.trim()) + history.filter { !it.equals(query.trim(),true) }).take(10)
-        ctx.getSharedPreferences("vibeify",0).edit().putString("searchHistory",history.joinToString("\n")).apply()
-        scope.launch { val r = withContext(Dispatchers.IO) { Api.search(query) }
+        ctx.getSharedPreferences("vibeify",0).edit().putString(historyKey,history.joinToString("\n")).apply()
+        uiScope.launch { val r = withContext(Dispatchers.IO) { Api.search(query) }
             if (gen == searchGen) { results = r; searching = false } } }
     Column(Modifier.fillMaxSize()) {
         Header(); SectionTitle("Search")
@@ -560,7 +725,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         if (results.isEmpty() && history.isNotEmpty() && !searching) {
             Row(Modifier.padding(horizontal=20.dp), verticalAlignment=Alignment.CenterVertically) {
                 Text("Recent searches", color=Color.White, fontWeight=FontWeight.Bold, modifier=Modifier.weight(1f))
-                TextButton(onClick={ history=emptyList(); ctx.getSharedPreferences("vibeify",0).edit().remove("searchHistory").apply() }) { Text("Clear") }
+                TextButton(onClick={ history=emptyList(); ctx.getSharedPreferences("vibeify",0).edit().remove(historyKey).apply() }) { Text("Clear") }
             }
             history.forEach { h -> Row(Modifier.fillMaxWidth().clickable{ q=h; go(h) }.padding(20.dp,10.dp), verticalAlignment=Alignment.CenterVertically) {
                 Icon(Icons.Default.History,null,tint=Muted); Spacer(Modifier.width(12.dp)); Text(h,color=Color.White) } }
@@ -595,7 +760,8 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 }
 
 @Composable fun LibraryScreen(player: PlayerState, liked: List<Track>, recent: List<Track>,
-    playlists: List<Playlist>, onPlaylists: (List<Playlist>) -> Unit, onAuth: () -> Unit) {
+    playlists: List<Playlist>, onPlaylists: (List<Playlist>) -> Unit, onAuth: () -> Unit,
+    onSignOut: () -> Unit = {}) {
     var selected by remember { mutableStateOf<Playlist?>(null) }
     var creating by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
@@ -609,10 +775,10 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 else Box(Modifier.size(52.dp).clip(CircleShape).background(Cobalt),contentAlignment=Alignment.Center){ Icon(Icons.Default.Person,null,tint=Color.White) }
                 Spacer(Modifier.width(14.dp)); Column(Modifier.weight(1f)) {
                     Text(u?.displayName?.ifBlank{null} ?: u?.email ?: "Guest listener",color=Color.White,fontWeight=FontWeight.Black,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-                    Text(when { Cloud.isAdmin -> "Admin • cloud sync on"; u!=null -> "Cloud sync on"; else -> "Log in to sync your library" },color=Muted,fontSize=12.sp)
+                    Text(when { Cloud.isAdmin -> "Admin • cloud sync on"; u!=null && Cloud.pullDoneUid==u.uid -> "Cloud sync on"; u!=null -> "Syncing your library..."; else -> "Log in to sync your library" },color=Muted,fontSize=12.sp)
                 }
                 if (u==null) Button(onClick=onAuth,colors=ButtonDefaults.buttonColors(containerColor=Cobalt)){ Text("Log in") }
-                else TextButton(onClick={ Cloud.signOut() }){ Text("Sign out") }
+                else TextButton(onClick=onSignOut){ Text("Sign out") }
             }
         }
         Spacer(Modifier.height(14.dp))
@@ -916,7 +1082,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             }
             val glow = isActive && progress >= start && progress < end
             withStyle(SpanStyle(color = color,
-                shadow = if (glow) Shadow(Accent.copy(alpha = .9f), androidx.compose.ui.geometry.Offset(0f, 0f), 28f) else null)) {
+                shadow = if (glow) Shadow(Accent.copy(alpha = .9f), Offset(0f, 0f), 28f) else null)) {
                 append(word)
             }
             if (wi < words.lastIndex) append(" ")
@@ -953,6 +1119,9 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     fun done(msg: String?) { busy = false; if (msg == null) onClose() else error = msg }
+    // A Google sign-in returning from the browser (app recreated meanwhile)
+    // is finished here instead of being lost or started twice.
+    LaunchedEffect(Unit) { if (Cloud.resumePendingGoogle(::done)) busy = true }
     AlertDialog(onDismissRequest = onClose,
         title = { Row(verticalAlignment = Alignment.CenterVertically) {
             Image(painterResource(R.drawable.logo), "VIBEIFY logo", Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Crop)
