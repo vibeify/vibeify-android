@@ -2025,7 +2025,7 @@ object HomeCache {
             contentScale = ContentScale.Crop, alpha = .38f)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
             if (showLyrics) listOf(Color.Black.copy(alpha = .62f), Color.Black.copy(alpha = .82f), Color(0xFF171817).copy(alpha = .96f))
-            else listOf(Cobalt.copy(alpha = .55f), Color(0xFF10182E), Color(0xFF171817))))
+            else listOf(Cobalt.copy(alpha = .55f), Color(0xFF10182E), Color(0xFF171817)))))
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().padding(16.dp, 12.dp, 16.dp, 0.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -2401,7 +2401,7 @@ object HomeCache {
                 progress >= start && progress < end
             withStyle(SpanStyle(color = color,
                 shadow = if (glow) Shadow(Color.White.copy(
-                    alpha = if (style == "Glow") .9f else .55f), Offset(0f, 0f),
+                    alpha = if (style == "Glow") .9f else .55f), androidx.compose.ui.geometry.Offset(0f, 0f),
                     if (style == "Glow") 36f else 24f) else null)) {
                 append(word)
             }
