@@ -441,7 +441,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     var results by remember { mutableStateOf<List<Track>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     val ctx = LocalContext.current
-    var history by remember { mutableStateOf(ctx.getSharedPreferences("vibeify",0).(getString("searchHistory","") ?: "").split("\n").filter { it.isNotBlank() }) }
+    var history by remember { mutableStateOf((ctx.getSharedPreferences("vibeify",0).getString("searchHistory","") ?: "").split("\n").filter { it.isNotBlank() }) }
     val scope = rememberCoroutineScope()
     var searchGen by remember { mutableIntStateOf(0) }
     fun go(query: String) { if (query.isBlank()) return; searching = true; val gen = ++searchGen
@@ -821,7 +821,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             }
             val glow = isActive && progress >= start && progress < end
             withStyle(SpanStyle(color = color,
-                shadow = if (glow) Shadow(Accent.copy(alpha = .9f), Offset(0f, 0f), 28f) else null)) {
+                shadow = if (glow) Shadow(Accent.copy(alpha = .9f), androidx.compose.ui.geometry.Offset(0f, 0f), 28f) else null)) {
                 append(word)
             }
             if (wi < words.lastIndex) append(" ")
