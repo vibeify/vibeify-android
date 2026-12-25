@@ -1,6 +1,6 @@
 package com.vibeify.app
 
-import android.app.Activity; import androidx.compose.foundation.layout.Column
+import android.app.Activity
 import android.app.DownloadManager
 import android.os.Environment
 import android.content.ComponentName
@@ -171,6 +171,20 @@ class PlayerState(context: Context) {
     private var smartExtending = false
     var error by mutableStateOf<String?>(null)
     var onTrackStarted: ((Track) -> Unit)? = null
+    // Recommendation signals (Recommend.SignalType): a track that
+    // played to the end, a manual skip inside the first 30s / 30%,
+    // and a repeat-one loop. The app persists them per account scope.
+    var onTrackCompleted: ((Track) -> Unit)? = null
+    var onEarlySkip: ((Track) -> Unit)? = null
+    var onTrackReplayed: ((Track) -> Unit)? = null
+    private fun noteEarlySkip() {
+        val t = current ?: return
+        // A listen-along guest following the host did not skip.
+        if (Party.role == "guest" && Party.listenAlong) return
+        val dur = if (duration > 0) duration else t.duration * 1000L
+        if (position in 3000..30000 && (dur <= 0 || position < dur * 0.3))
+            try { onEarlySkip?.invoke(t) } catch (e: Exception) { }
+    }
     private var generation = 0
     private var consecutiveFailures = 0
     private var connecting = false
@@ -241,7 +255,12 @@ class PlayerState(context: Context) {
                         // Buffering after prepare()/seek shows the spinner
                         // too, not just the stream-URL fetch; READY clears it.
                         if (!starting) loading = s == Player.STATE_BUFFERING
-                        if (s == Player.STATE_ENDED) next(auto = true)
+                        if (s == Player.STATE_ENDED) {
+                            current?.let { t -> try {
+                                onTrackCompleted?.invoke(t)
+                            } catch (e: Exception) { } }
+                            next(auto = true)
+                        }
                         if (c.duration > 0) duration = c.duration
                     }
                     override fun onMediaItemTransition(item: MediaItem?, reason: Int) =
@@ -408,6 +427,16 @@ class PlayerState(context: Context) {
         if (ni == index) return
         val t = queue.getOrNull(ni) ?: return
         if (item?.mediaId != t.id) return
+        // The service advanced on its own: the previous track played
+        // to the end. A seek forward (notification/Bluetooth next, or
+        // the in-app next button) inside 30s is an early skip; the
+        // app dedupes it against the next() callback below.
+        val prevTrack = queue.getOrNull(index)
+        if (prevTrack != null && prevTrack.id != t.id) {
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+                try { onTrackCompleted?.invoke(prevTrack) } catch (e: Exception) { }
+            else if (ni > index) noteEarlySkip()
+        }
         index = ni; loading = false; position = 0; pendingSeekMs = 0; persistQueue()
         if (shuffle) shuffleNext = pickShuffleNext()
         error = null; consecutiveFailures = 0
@@ -417,6 +446,8 @@ class PlayerState(context: Context) {
     }
     fun play(list: List<Track>, i: Int) {
         if (list.isEmpty() || i !in list.indices) return
+        // Tapping a different song early abandons the current one.
+        if (current != null && current?.id != list[i].id) noteEarlySkip()
         Diagnostics.event("play")
         error = null; consecutiveFailures = 0; queue = list; index = i
         position = 0; pendingSeekMs = 0; persistQueue()
@@ -481,7 +512,11 @@ class PlayerState(context: Context) {
         }
     }
     fun next(auto: Boolean = false) {
-        if (auto && repeat == 2) { controller?.seekTo(0); controller?.play(); return }
+        if (auto && repeat == 2) {
+            current?.let { t -> try { onTrackReplayed?.invoke(t) }
+                catch (e: Exception) { } }
+            controller?.seekTo(0); controller?.play(); return }
+        if (!auto) noteEarlySkip()
         val c = controller
         if (!auto && c != null && windowNeighbour(c, 1) != null &&
             windowNeighbour(c, 1) == nextIndexAfter(index) && c.hasNextMediaItem()) {
@@ -534,7 +569,9 @@ class PlayerState(context: Context) {
         if (shuffle) shuffleNext = pickShuffleNext()
         position = 0; pendingSeekMs = 0; startCurrent(); return true
     }
-    fun playAt(i: Int) { if (i in queue.indices) { index = i; position = 0; pendingSeekMs = 0; if (shuffle) shuffleNext = pickShuffleNext(); startCurrent() } }
+    fun playAt(i: Int) { if (i in queue.indices) {
+        if (i != index) noteEarlySkip()
+        index = i; position = 0; pendingSeekMs = 0; if (shuffle) shuffleNext = pickShuffleNext(); startCurrent() } }
     fun removeAt(i: Int) { if (i in queue.indices && i != index) { queue = queue.filterIndexed { j,_ -> j != i }; if (i < index) index--; shuffleNext = if (shuffle) pickShuffleNext() else null; persistQueue(); clearWindow(); preloadWindow(generation) } }
     /** Reorder the queue (the playing song itself stays put). */
     fun moveInQueue(from: Int, to: Int) {
@@ -640,6 +677,29 @@ fun savePlaylists(ctx: Context, scope: String, list: List<Playlist>) {
     val arr=JSONArray(); list.forEach { p -> val ta=JSONArray(); p.tracks.forEach { ta.put(JSONObject().put("id",it.id).put("title",it.title).put("artist",it.artist).put("duration",it.duration).put("art",it.art)) }
         arr.put(JSONObject().put("id",p.id).put("name",p.name).put("description",p.description).put("createdAt",p.createdAt).put("tracks",ta)) }
     ctx.getSharedPreferences("vibeify",0).edit().putString("playlists:$scope",arr.toString()).apply()
+}
+// Recommendation signals (Recommend.SignalType weights), stored per
+// account scope on this device only - never uploaded. Newest first,
+// capped at 500; the engine decays and dedupes them when scoring.
+fun loadRecoSignals(ctx: Context, scope: String): List<Recommend.Signal> = try {
+    val arr = JSONArray(ctx.getSharedPreferences("vibeify", 0)
+        .getString("recoSignals:$scope", "[]"))
+    (0 until arr.length()).mapNotNull { val o = arr.getJSONObject(it)
+        val type = try { Recommend.SignalType.valueOf(o.optString("type")) }
+            catch (e: Exception) { null } ?: return@mapNotNull null
+        val t = Track(o.optString("id"), o.optString("title"),
+            o.optString("artist"), o.optInt("duration"), o.optString("art"))
+        if (t.id.isBlank()) null
+        else Recommend.Signal(t, type, o.optLong("at")) }
+} catch (e: Exception) { emptyList() }
+fun saveRecoSignals(ctx: Context, scope: String, list: List<Recommend.Signal>) {
+    val arr = JSONArray(); list.take(500).forEach { sig -> arr.put(JSONObject()
+        .put("id", sig.track.id).put("title", sig.track.title)
+        .put("artist", sig.track.artist).put("duration", sig.track.duration)
+        .put("art", sig.track.art).put("type", sig.type.name)
+        .put("at", sig.atMillis)) }
+    ctx.getSharedPreferences("vibeify", 0).edit()
+        .putString("recoSignals:$scope", arr.toString()).apply()
 }
 // Albums: the API is search/stream only and has no album field, so an
 // album is derived from search metadata exactly like the website
@@ -832,11 +892,47 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     val likedState = rememberUpdatedState(liked); val playlistsState = rememberUpdatedState(playlists)
     val recentState = rememberUpdatedState(recent); val scopeState = rememberUpdatedState(libraryScope)
     fun scopeUid(scope: String = libraryScope): String? = scope.takeIf { it != "guest" }
-    LaunchedEffect(player) { player.onTrackStarted = { t ->
-        val nr = (listOf(t) + recentState.value.filter { it.id != t.id }).take(50); recent = nr
-        saveTracks(ctx, "recent", scopeState.value, nr)
-        Cloud.syncLibrary(ctx, scopeUid(scopeState.value), likedState.value,
-            playlistsState.value, nr, setOf("recent")) } }
+    // Recommendation signals for this account scope (on-device only).
+    var recoSignals by remember { mutableStateOf(
+        loadRecoSignals(ctx, initialUid ?: "guest")) }
+    fun recordSignal(type: Recommend.SignalType, t: Track) {
+        if (t.id.isBlank()) return
+        val now = System.currentTimeMillis()
+        val existing = recoSignals
+        val stateSignal = type == Recommend.SignalType.LIKE ||
+            type == Recommend.SignalType.PLAYLIST ||
+            type == Recommend.SignalType.NOT_INTERESTED
+        // Event signals collapse inside 10 minutes (double callbacks);
+        // state signals replace the older entry for the same track.
+        if (!stateSignal && existing.any { it.type == type &&
+                it.track.id == t.id && now - it.atMillis < 10L * 60 * 1000 }) return
+        val kept = if (stateSignal) existing.filter {
+            !(it.type == type && it.track.id == t.id) } else existing
+        recoSignals = (listOf(Recommend.Signal(t, type, now)) + kept).take(500)
+        saveRecoSignals(ctx, scopeState.value, recoSignals)
+    }
+    fun removeSignal(type: Recommend.SignalType, trackId: String) {
+        if (recoSignals.none { it.type == type && it.track.id == trackId }) return
+        recoSignals = recoSignals.filter {
+            !(it.type == type && it.track.id == trackId) }
+        saveRecoSignals(ctx, scopeState.value, recoSignals)
+    }
+    LaunchedEffect(player) {
+        player.onTrackStarted = { t ->
+            // Starting a song already in recent history is a replay.
+            if (recentState.value.any { it.id == t.id })
+                recordSignal(Recommend.SignalType.REPLAY, t)
+            val nr = (listOf(t) + recentState.value.filter { it.id != t.id }).take(50); recent = nr
+            saveTracks(ctx, "recent", scopeState.value, nr)
+            Cloud.syncLibrary(ctx, scopeUid(scopeState.value), likedState.value,
+                playlistsState.value, nr, setOf("recent")) }
+        player.onTrackCompleted = { t ->
+            recordSignal(Recommend.SignalType.COMPLETE, t) }
+        player.onEarlySkip = { t ->
+            recordSignal(Recommend.SignalType.EARLY_SKIP, t) }
+        player.onTrackReplayed = { t ->
+            recordSignal(Recommend.SignalType.REPLAY, t) }
+    }
     // Account isolation: whenever the signed-in account changes (sign-in,
     // sign-out, direct switch) the previous library leaves the screen at
     // once and only the new scope loads. The cloud copy then replaces
@@ -851,6 +947,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             liked = loadLiked(ctx, scope); playlists = loadPlaylists(ctx, scope)
             recent = loadTracks(ctx, "recent", scope)
             savedAlbums = loadSavedAlbums(ctx, scope)
+            recoSignals = loadRecoSignals(ctx, scope)
         }
         if (uid != null) Cloud.pullLibrary(uid) { cl, cp, cr ->
             if (Cloud.user?.uid != uid) return@pullLibrary
@@ -872,6 +969,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         liked = loadLiked(ctx, "guest"); playlists = loadPlaylists(ctx, "guest")
         recent = loadTracks(ctx, "recent", "guest")
         savedAlbums = loadSavedAlbums(ctx, "guest")
+        recoSignals = loadRecoSignals(ctx, "guest")
         Cloud.signOut()
     }
     var tab by remember { mutableIntStateOf(0) }
@@ -896,10 +994,33 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         update = null
     }
     fun toggleLike(t: Track) {
-        liked = if (liked.any { it.id == t.id }) liked.filter { it.id != t.id }
+        val adding = liked.none { it.id == t.id }
+        liked = if (!adding) liked.filter { it.id != t.id }
             else (listOf(t) + liked).take(1000)
         saveLiked(ctx, libraryScope, liked)
         Cloud.syncLibrary(ctx, scopeUid(), liked, playlists, recent, setOf("liked"))
+        // Like +5; unliking withdraws it. Liking also cancels any
+        // earlier Not Interested for the same song.
+        if (adding) {
+            removeSignal(Recommend.SignalType.NOT_INTERESTED, t.id)
+            recordSignal(Recommend.SignalType.LIKE, t)
+        } else removeSignal(Recommend.SignalType.LIKE, t.id)
+    }
+    fun notInterested(t: Track) {
+        // Not interested -10 plus hard exclusion from every
+        // recommendation row; a liked song is unliked at the same time.
+        recordSignal(Recommend.SignalType.NOT_INTERESTED, t)
+        if (liked.any { it.id == t.id }) {
+            liked = liked.filter { it.id != t.id }
+            saveLiked(ctx, libraryScope, liked)
+            Cloud.syncLibrary(ctx, scopeUid(), liked, playlists, recent, setOf("liked"))
+            removeSignal(Recommend.SignalType.LIKE, t.id)
+        }
+        Toast.makeText(ctx, "Got it. We will show less like this.",
+            Toast.LENGTH_SHORT).show()
+        if (player.current?.id == t.id &&
+            (player.index < player.queue.lastIndex || player.repeat == 1))
+            player.next()
     }
     fun toggleSaveAlbum(a: Album) {
         savedAlbums = if (savedAlbums.any { it.key == a.key })
@@ -908,6 +1029,18 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         saveSavedAlbums(ctx, libraryScope, savedAlbums)
     }
     fun updatePlaylists(it: List<Playlist>) {
+        // Playlist +6 for songs newly added (a bulk import is not a
+        // per-song choice, so more than 20 at once records nothing);
+        // removing a song from every playlist withdraws the signal.
+        val oldIds = playlists.flatMap { pl -> pl.tracks.map { t -> t.id } }.toSet()
+        val newIds = it.flatMap { pl -> pl.tracks.map { t -> t.id } }.toSet()
+        val added = it.flatMap { pl -> pl.tracks }
+            .filter { t -> t.id !in oldIds }.distinctBy { t -> t.id }
+        if (added.size in 1..20) added.forEach { t ->
+            recordSignal(Recommend.SignalType.PLAYLIST, t) }
+        playlists.flatMap { pl -> pl.tracks }
+            .filter { t -> t.id !in newIds }.distinctBy { t -> t.id }
+            .forEach { t -> removeSignal(Recommend.SignalType.PLAYLIST, t.id) }
         playlists = it; savePlaylists(ctx, libraryScope, it)
         Cloud.syncLibrary(ctx, scopeUid(), liked, it, recent, setOf("playlists"))
     }
@@ -938,7 +1071,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 if (Cloud.configLoaded && !Cloud.config.siteEnabled && !Cloud.isAdmin) MaintenanceScreen { showAuth = true }
                 else AnimatedContent(tab, transitionSpec = { fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it/8 } togetherWith fadeOut(tween(160)) }, label = "tab") { t ->
                     when (t) {
-                        0 -> HomeScreen(player, recent, liked, playlists)
+                        0 -> HomeScreen(player, recent, liked, playlists, libraryScope, recoSignals)
                         1 -> SearchScreen(player, libraryScope, playlists,
                             savedAlbums) { toggleSaveAlbum(it) }
                         2 -> DiscoverScreen(player)
@@ -983,7 +1116,8 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             }
         }
         AnimatedVisibility(showPlayer && player.current != null, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
-            FullPlayer(player, liked, { toggleLike(it) }, playlists, { updatePlaylists(it) }) { showPlayer = false }
+            FullPlayer(player, liked, { toggleLike(it) }, playlists, { updatePlaylists(it) },
+                onNotInterested = { notInterested(it) }) { showPlayer = false }
         }
         if (showAuth) AuthDialog { showAuth = false }
         update?.let { v ->
@@ -1061,7 +1195,9 @@ object HomeCache {
 }
 
 @Composable fun HomeScreen(player: PlayerState, recent: List<Track> = emptyList(),
-    liked: List<Track> = emptyList(), playlists: List<Playlist> = emptyList()) {
+    liked: List<Track> = emptyList(), playlists: List<Playlist> = emptyList(),
+    scope: String = "guest",
+    recoSignals: List<Recommend.Signal> = emptyList()) {
     val ctx = LocalContext.current
     remember { HomeCache.load(ctx); true }
     var sections by remember { mutableStateOf(HomeCache.sections) }
@@ -1106,18 +1242,30 @@ object HomeCache {
             }
         }
     }
-    // Personalised rows derived on-device from liked/recent artists and
-    // the sections already loaded - no extra API calls, nothing uploaded.
-    val seedArtists = (recent + liked).map {
-        it.artist.substringBefore(",").substringBefore("&").trim() }
-        .filter { it.isNotBlank() }.distinct().take(3)
+    // Personalised rows from the hybrid engine (Recommend.kt):
+    // content-based taste + on-device collaborative co-occurrence +
+    // listening behaviour over the sections already loaded - no extra
+    // API calls, nothing uploaded. Search history and followed artists
+    // are read from this account scope's local preferences. Reasons
+    // stay internal: TrackRow's subtitle slot shows the artist, and
+    // replacing it would be a redesign.
+    val searchHistory = remember(scope) {
+        (ctx.getSharedPreferences("vibeify", 0)
+            .getString("searchHistory:$scope", "") ?: "")
+            .split("\n").filter { it.isNotBlank() } }
+    val followedArtists = remember(scope) {
+        (ctx.getSharedPreferences("vibeify", 0)
+            .getString("followedArtists:$scope", "") ?: "")
+            .split("\n").filter { it.isNotBlank() } }
+    val reco = remember(sections, recent, liked, playlists,
+        followedArtists, searchHistory, recoSignals) {
+        Recommend.home(sections, liked = liked, recent = recent,
+            playlists = playlists, followedArtists = followedArtists,
+            searchHistory = searchHistory, signals = recoSignals,
+            hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) }
+    val madeForYou = reco.madeForYou.map { it.track }
+    val recommended = reco.recommended.map { it.track }
     val allSectionTracks = sections.values.flatten().distinctBy { it.id }
-    val madeForYou = if (seedArtists.isEmpty()) emptyList() else allSectionTracks.filter { t ->
-        seedArtists.any { a -> t.artist.contains(a, ignoreCase = true) } &&
-            recent.none { it.id == t.id } }.take(15)
-    val heardIds = (recent + liked).map { it.id }.toSet()
-    val recommended = allSectionTracks.filter { it.id !in heardIds }
-        .sortedBy { it.id.hashCode() }.take(15)
     val popularArtists = allSectionTracks.groupBy {
         it.artist.substringBefore(",").substringBefore("&").trim() }
         .filterKeys { it.isNotBlank() }.entries
@@ -1179,6 +1327,23 @@ object HomeCache {
         if (recent.isNotEmpty()) { item { SectionTitle("Recently Played") }; item { TrackRow(recent, player) } }
         if (madeForYou.isNotEmpty()) {
             item { SectionTitle("Made For You") }; item { TrackRow(madeForYou, player) } }
+        // Personal rows from the same engine pass (no extra API calls);
+        // each appears only when the engine found enough real picks.
+        if (reco.heavyRotation.isNotEmpty()) {
+            item { SectionTitle("Heavy Rotation") }
+            item { TrackRow(reco.heavyRotation, player) } }
+        if (reco.becauseYouListened.isNotEmpty()) {
+            item { SectionTitle("Because You Listened") }
+            item { TrackRow(reco.becauseYouListened.map { it.track }, player) } }
+        if (reco.discoverWeekly.isNotEmpty()) {
+            item { SectionTitle("Discover Weekly") }
+            item { TrackRow(reco.discoverWeekly.map { it.track }, player) } }
+        if (reco.dailyMix.isNotEmpty()) {
+            item { SectionTitle("Daily Mix") }
+            item { TrackRow(reco.dailyMix.map { it.track }, player) } }
+        if (reco.hiddenGems.isNotEmpty()) {
+            item { SectionTitle("Hidden Gems") }
+            item { TrackRow(reco.hiddenGems.map { it.track }, player) } }
         if (playlists.any { it.tracks.isNotEmpty() }) {
             item { SectionTitle("Your Playlists") }
             item { LazyRow(contentPadding = PaddingValues(horizontal = 20.dp),
@@ -1223,7 +1388,7 @@ object HomeCache {
             }
         }
         if (recommended.isNotEmpty() && sections.isNotEmpty()) {
-            item { SectionTitle(if (seedArtists.isEmpty()) "Recommended" else "Recommended For You") }
+            item { SectionTitle(if (!reco.personalized) "Recommended" else "Recommended For You") }
             item { TrackRow(recommended, player) } }
         item { Spacer(Modifier.height(24.dp)) }
     }
@@ -1842,7 +2007,7 @@ object HomeCache {
     }
 }
 
-@Composable fun FullPlayer(player: PlayerState, liked: List<Track>, onLike: (Track) -> Unit, playlists: List<Playlist> = emptyList(), onPlaylists: (List<Playlist>) -> Unit = {}, onClose: () -> Unit) {
+@Composable fun FullPlayer(player: PlayerState, liked: List<Track>, onLike: (Track) -> Unit, playlists: List<Playlist> = emptyList(), onPlaylists: (List<Playlist>) -> Unit = {}, onNotInterested: (Track) -> Unit = {}, onClose: () -> Unit) {
     val t = player.current ?: return
     var showLyrics by remember { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
@@ -1860,7 +2025,7 @@ object HomeCache {
             contentScale = ContentScale.Crop, alpha = .38f)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
             if (showLyrics) listOf(Color.Black.copy(alpha = .62f), Color.Black.copy(alpha = .82f), Color(0xFF171817).copy(alpha = .96f))
-            else listOf(Cobalt.copy(alpha = .55f), Color(0xFF10182E), Color(0xFF171817))))) 
+            else listOf(Cobalt.copy(alpha = .55f), Color(0xFF10182E), Color(0xFF171817))))
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().padding(16.dp, 12.dp, 16.dp, 0.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -1970,6 +2135,7 @@ object HomeCache {
                 IconButton(onClick = { showQueue = true }) { Icon(Icons.Default.QueueMusic, "Queue", tint = Color.White) }
                 IconButton(onClick = { player.startRadio() }) { Icon(Icons.Default.Radio, "Song radio", tint = Color.White) }
                 IconButton(onClick = { showAdd = true }) { Icon(Icons.Default.PlaylistAdd, "Add to playlist", tint = Color.White) }
+                IconButton(onClick = { onNotInterested(t) }) { Icon(Icons.Default.Block, "Not interested", tint = Color.White) }
                 if (Cloud.canDownload) IconButton(onClick = { player.download(t) }) { Icon(Icons.Default.Download, "Download", tint = Color.White) }
                 IconButton(onClick = { showSleep = true }) { Icon(Icons.Default.Bedtime, "Sleep timer", tint = if (player.sleepAt>0) Accent else Color.White) }
                 IconButton(onClick = { showQuality = true }) { Icon(Icons.Default.HighQuality, "Quality and data saver", tint = if (player.dataSaver) Accent else Color.White) }
@@ -2235,7 +2401,7 @@ object HomeCache {
                 progress >= start && progress < end
             withStyle(SpanStyle(color = color,
                 shadow = if (glow) Shadow(Color.White.copy(
-                    alpha = if (style == "Glow") .9f else .55f), androidx.compose.ui.geometry.Offset(0f, 0f),
+                    alpha = if (style == "Glow") .9f else .55f), Offset(0f, 0f),
                     if (style == "Glow") 36f else 24f) else null)) {
                 append(word)
             }
