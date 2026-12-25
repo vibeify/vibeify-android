@@ -24,7 +24,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
-
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -79,10 +78,16 @@ class PlayerState(context: Context) {
     var position by mutableLongStateOf(0L)
     var duration by mutableLongStateOf(0L)
     var loading by mutableStateOf(false)
+    // True only while a stream URL is being fetched for a tap; toggle()
+    // ignores taps then so the old track cannot restart under the spinner.
+    private var starting by mutableStateOf(false)
+    // Stable shuffle pick, preloaded into the session window so the
+    // notification / lock-screen Next button works in shuffle too.
+    private var shuffleNext: Int? = null
     private var shuffleState by mutableStateOf(false)
     var shuffle: Boolean
         get() = shuffleState
-        set(v) { shuffleState = v; if (v) clearWindow() else preloadWindow(generation) }
+        set(v) { shuffleState = v; shuffleNext = if (v) pickShuffleNext() else null; preloadWindow(generation) }
     private var repeatState by mutableIntStateOf(0) // 0 off, 1 all, 2 one
     var repeat: Int
         get() = repeatState
@@ -126,6 +131,9 @@ class PlayerState(context: Context) {
                 c.addListener(object : Player.Listener {
                     override fun onIsPlayingChanged(p: Boolean) { playing = p; if (p) { error = null; consecutiveFailures = 0 } }
                     override fun onPlaybackStateChanged(s: Int) {
+                        // Buffering after prepare()/seek shows the spinner
+                        // too, not just the stream-URL fetch; READY clears it.
+                        if (!starting) loading = s == Player.STATE_BUFFERING
                         if (s == Player.STATE_ENDED) next(auto = true)
                         if (c.duration > 0) duration = c.duration
                     }
@@ -133,9 +141,9 @@ class PlayerState(context: Context) {
                         onTransitionTo(item, reason)
                     override fun onPlayerError(e: PlaybackException) {
                         // A bad stream/decoder must skip, not crash or hang.
-                        loading = false; playing = false
-                        if (++consecutiveFailures < 3 && queue.size > 1) advance()
-                        else error = "This song could not play. Please try another song."
+                        loading = false; starting = false; playing = false
+                        if (!(++consecutiveFailures < 3 && queue.size > 1 && advance()))
+                            error = "This song could not play. Please try another song."
                     }
                 })
                 scope.launch { while (true) { try {
@@ -165,8 +173,11 @@ class PlayerState(context: Context) {
     }
     // Neighbours that can be queued in the service ahead of time. Shuffle
     // (random pick) and repeat-one keep the old UI-driven advance instead.
+    private fun pickShuffleNext(): Int? =
+        if (queue.size <= 1) null else { var n = index; while (n == index) n = queue.indices.random(); n }
     private fun nextIndexAfter(i: Int): Int? = when {
-        i < 0 || shuffle || repeat == 2 || queue.size <= 1 -> null
+        i < 0 || repeat == 2 || queue.size <= 1 -> null
+        shuffle -> shuffleNext?.takeIf { it in queue.indices && it != i }
         i + 1 < queue.size -> i + 1
         repeat == 1 -> 0
         else -> null
@@ -285,6 +296,7 @@ class PlayerState(context: Context) {
         val t = queue.getOrNull(ni) ?: return
         if (item?.mediaId != t.id) return
         index = ni; loading = false
+        if (shuffle) shuffleNext = pickShuffleNext()
         error = null; consecutiveFailures = 0
         val gen = ++generation
         try { onTrackStarted?.invoke(t) } catch (e: Exception) { }
@@ -293,48 +305,50 @@ class PlayerState(context: Context) {
     fun play(list: List<Track>, i: Int) {
         if (list.isEmpty() || i !in list.indices) return
         error = null; consecutiveFailures = 0; queue = list; index = i
+        if (shuffle) shuffleNext = pickShuffleNext()
         if (controller == null) connect() // tap before service bound: retry bind, startCurrent waits below
         startCurrent()
     }
     private fun startCurrent() {
         val t = current ?: return
         val gen = ++generation
-        loading = true
+        loading = true; starting = true
         scope.launch {
             // Wait briefly for the MediaController if the user tapped before
             // the service finished binding (previously the tap did nothing).
             var c = controller; var waited = 0
             while (c == null && waited < 5000) { delay(150); waited += 150; c = controller }
             if (gen != generation) return@launch
-            if (c == null) { loading = false; error = "Player is still starting. Please tap again."; return@launch }
+            if (c == null) { loading = false; starting = false; error = "Player is still starting. Please tap again."; return@launch }
             val url = withContext(Dispatchers.IO) { try { Api.saavn.stream(t.id).url } catch (e: Exception) { null } }
             if (gen != generation) return@launch // a newer tap superseded this one
-            loading = false
             if (url.isNullOrBlank() || !(url.startsWith("http://") || url.startsWith("https://"))) {
                 // Bounded skip: never loop forever through a dead queue.
-                if (++consecutiveFailures < 3 && queue.size > 1) advance()
-                else error = "This song could not play. Please check your internet and try again."
+                loading = false; starting = false
+                if (!(++consecutiveFailures < 3 && queue.size > 1 && advance()))
+                    error = "This song could not play. Please check your internet and try again."
                 return@launch
             }
             try {
                 windowToken++ // cancel preloads for the previous track
                 c.setMediaItem(mediaItem(t, httpsUrl(url))); windowIndices = listOf(index)
-                c.prepare(); c.play()
+                c.prepare(); c.play(); starting = false // buffering spinner takes over via STATE_BUFFERING
                 try { onTrackStarted?.invoke(t) } catch (e: Exception) { }
                 preloadWindow(gen)
             } catch (e: Exception) {
+                loading = false; starting = false
                 error = "This song could not play. Please try another song."
             }
         }
     }
     fun toggle() {
+        if (starting) return // a tap is already loading; do not restart the old track
         val c = controller
         if (c == null) { // service never bound / bind failed: retry properly
             if (current != null) { error = null; consecutiveFailures = 0; connect(); startCurrent() }
             return
         }
         when {
-            c.isPlaying -> c.pause()
             // After STATE_ENDED (queue finished), a player error, or an
             // idle/unprepared player, plain play() is a no-op in Media3 -
             // the button looked dead. Restart the current track with a
@@ -343,6 +357,8 @@ class PlayerState(context: Context) {
                 c.playbackState == Player.STATE_IDLE -> {
                 error = null; consecutiveFailures = 0; startCurrent()
             }
+            // Buffering with play intent: pause instead of a no-op play().
+            c.isPlaying || c.playWhenReady -> c.pause()
             else -> c.play()
         }
     }
@@ -355,17 +371,22 @@ class PlayerState(context: Context) {
         }
         advance()
     }
-    fun advance() {
-        if (queue.isEmpty()) return
+    /** Returns false at the end of the queue so callers can show an error
+     *  instead of leaving a silent, apparently dead player. */
+    fun advance(): Boolean {
+        if (queue.isEmpty()) return false
         index = when {
-            shuffle && queue.size > 1 -> { var n = index; while (n == index) n = queue.indices.random(); n }
+            shuffle && queue.size > 1 -> shuffleNext?.takeIf { it in queue.indices && it != index }
+                ?: pickShuffleNext() ?: return false
             index + 1 < queue.size -> index + 1
             repeat == 1 -> 0
-            else -> return
-        }; startCurrent()
+            else -> return false
+        }
+        if (shuffle) shuffleNext = pickShuffleNext()
+        startCurrent(); return true
     }
-    fun playAt(i: Int) { if (i in queue.indices) { index = i; startCurrent() } }
-    fun removeAt(i: Int) { if (i in queue.indices && i != index) { queue = queue.filterIndexed { j,_ -> j != i }; if (i < index) index--; clearWindow(); preloadWindow(generation) } }
+    fun playAt(i: Int) { if (i in queue.indices) { index = i; if (shuffle) shuffleNext = pickShuffleNext(); startCurrent() } }
+    fun removeAt(i: Int) { if (i in queue.indices && i != index) { queue = queue.filterIndexed { j,_ -> j != i }; if (i < index) index--; shuffleNext = if (shuffle) pickShuffleNext() else null; clearWindow(); preloadWindow(generation) } }
     fun updateQuality(q: String) { quality = q; ctx.getSharedPreferences("vibeify",0).edit().putString("quality",q).apply() }
     fun download(t: Track) {
         if (!Cloud.canDownload) return
@@ -573,7 +594,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         update?.let { v ->
             AlertDialog(onDismissRequest = { dismissUpdate() },
                 title = { Text("New version available • v${v.versionName.orEmpty()}") },
-                text = { Text(v.changelog.orEmpty()) },
+                text = { Text(v.changelog.orEmpty(), modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) },
                 confirmButton = { TextButton(onClick = {
                     // Never crash on a blank/malformed update URL or missing browser.
                     val apk = v.apkUrl.orEmpty()
@@ -686,13 +707,14 @@ object HomeCache {
                     Text("Feel the music.", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Black)
                     Text("Millions of songs, synced lyrics and a player that feels alive.", color = Color(0xFFD6E2FF))
                     Spacer(Modifier.height(16.dp))
-                    Row {
+                    // Stacked: side by side overflowed/clipped at 360dp.
+                    Column {
                         Button(onClick = { sections["Trending Music"]?.let { if (it.isNotEmpty()) player.play(it, 0) } },
                             colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Cobalt)) {
-                            Icon(Icons.Default.PlayArrow, null); Text(" Play trending") }
-                        Spacer(Modifier.width(10.dp))
+                            Icon(Icons.Default.PlayArrow, null); Text(" Play trending", maxLines = 1) }
+                        Spacer(Modifier.height(10.dp))
                         OutlinedButton(onClick = { sections.values.flatten().shuffled().let { if (it.isNotEmpty()) player.play(it, 0) } }) {
-                            Icon(Icons.Default.Shuffle, null, tint = Color.White); Text(" Shuffle", color = Color.White) }
+                            Icon(Icons.Default.Shuffle, null, tint = Color.White); Text(" Shuffle", color = Color.White, maxLines = 1) }
                     }
                 }
             }
@@ -772,7 +794,7 @@ object HomeCache {
 }
 
 @Composable fun TrackList(tracks: List<Track>, player: PlayerState) {
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 28.dp)) {
         itemsIndexed(tracks, key = { i, t -> t.id + "#" + i }) { i, _ ->
             TrackListItem(tracks, i, player)
         }
@@ -806,17 +828,24 @@ object HomeCache {
                 AssistChip(onClick = { q = chip; go(chip) }, label = { Text(chip) }, modifier = Modifier.padding(end = 8.dp))
             }
         }
-        if (results.isEmpty() && history.isNotEmpty() && !searching) {
-            Row(Modifier.padding(horizontal=20.dp), verticalAlignment=Alignment.CenterVertically) {
-                Text("Recent searches", color=Color.White, fontWeight=FontWeight.Bold, modifier=Modifier.weight(1f))
-                TextButton(onClick={ history=emptyList(); ctx.getSharedPreferences("vibeify",0).edit().remove(historyKey).apply() }) { Text("Clear") }
+        // Bounded, scrolling area: unbounded history rows / a fillMaxSize
+        // list inside this Column overflowed small screens and clipped.
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            when {
+                searching -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) }
+                results.isNotEmpty() -> TrackList(results, player)
+                history.isNotEmpty() -> LazyColumn(Modifier.fillMaxSize()) {
+                    item { Row(Modifier.padding(horizontal=20.dp), verticalAlignment=Alignment.CenterVertically) {
+                        Text("Recent searches", color=Color.White, fontWeight=FontWeight.Bold, modifier=Modifier.weight(1f))
+                        TextButton(onClick={ history=emptyList(); ctx.getSharedPreferences("vibeify",0).edit().remove(historyKey).apply() }) { Text("Clear") } } }
+                    items(history) { h -> Row(Modifier.fillMaxWidth().clickable{ q=h; go(h) }.padding(20.dp,10.dp), verticalAlignment=Alignment.CenterVertically) {
+                        Icon(Icons.Default.History,null,tint=Muted); Spacer(Modifier.width(12.dp))
+                        Text(h,color=Color.White,maxLines=1,overflow=TextOverflow.Ellipsis) } }
+                    item { Spacer(Modifier.height(24.dp)) }
+                }
+                else -> Text("Search millions of songs.", color = Muted, modifier = Modifier.padding(20.dp))
             }
-            history.forEach { h -> Row(Modifier.fillMaxWidth().clickable{ q=h; go(h) }.padding(20.dp,10.dp), verticalAlignment=Alignment.CenterVertically) {
-                Icon(Icons.Default.History,null,tint=Muted); Spacer(Modifier.width(12.dp)); Text(h,color=Color.White) } }
         }
-        if (searching) Box(Modifier.fillMaxWidth().padding(30.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) }
-        else if (results.isEmpty()) Text("Search millions of songs.", color = Muted, modifier = Modifier.padding(20.dp))
-        else TrackList(results, player)
     }
 }
 
@@ -838,8 +867,10 @@ object HomeCache {
                 }
             }
         }
-        if (tracks.isNotEmpty()) TrackList(tracks, player)
-        else Text("Pick a mood to start listening.", color = Muted, modifier = Modifier.padding(20.dp))
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (tracks.isNotEmpty()) TrackList(tracks, player)
+            else Text("Pick a mood to start listening.", color = Muted, modifier = Modifier.padding(20.dp))
+        }
     }
 }
 
@@ -903,7 +934,10 @@ object HomeCache {
         item { Spacer(Modifier.height(24.dp)) }
     }
     selected?.let { pl -> AlertDialog(onDismissRequest={selected=null},title={Text(pl.name)},
-        text={ if(pl.tracks.isEmpty()) Text("No songs yet. Add songs from the player.") else Column{ pl.tracks.take(8).forEach{ Text(it.title,maxLines=1,overflow=TextOverflow.Ellipsis) } } },
+        text={ if(pl.tracks.isEmpty()) Text("No songs yet. Add songs from the player.") else LazyColumn(Modifier.heightIn(max=360.dp)){ itemsIndexed(pl.tracks){ i,tr ->
+            Row(Modifier.fillMaxWidth().clickable{ player.play(pl.tracks,i); selected=null }.padding(vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
+                AsyncImage(tr.art,null,Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)),contentScale=ContentScale.Crop)
+                Spacer(Modifier.width(10.dp)); Column(Modifier.weight(1f)){ Text(tr.title,maxLines=1,overflow=TextOverflow.Ellipsis); Text(tr.artist,maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=12.sp) } } } } },
         confirmButton={ TextButton(onClick={ if(pl.tracks.isNotEmpty()) player.play(pl.tracks,0); selected=null }){ Text("Play") } },
         dismissButton={ TextButton(onClick={selected=null}){ Text("Close") } }) }
     if (creating) AlertDialog(onDismissRequest={creating=false},title={Text("Create playlist")},
@@ -952,7 +986,7 @@ object HomeCache {
     var showQuality by remember { mutableStateOf(false) }
     var showAdd by remember { mutableStateOf(false) }
     val artScale by animateFloatAsState(if (player.playing) 1f else .94f, tween(450), label="art")
-    Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
+    Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding().navigationBarsPadding()) {
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
             listOf(Cobalt.copy(alpha = .55f), Color(0xFF10182E), Bg))))
         Column(Modifier.fillMaxSize().padding(24.dp)) {
@@ -1005,6 +1039,13 @@ object HomeCache {
                     }
                 }
             }
+            player.error?.let { msg ->
+                Text(msg, color = Color(0xFFFFB4A2), fontSize = 13.sp, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                        .background(Color.White.copy(alpha = .08f)).padding(12.dp, 8.dp))
+                Spacer(Modifier.height(8.dp))
+            }
             val dur = if (player.duration > 0) player.duration else t.duration * 1000L
             var scrub by remember(t.id) { mutableStateOf<Float?>(null) }
             Slider(value = scrub ?: (if (dur > 0) (player.position.toFloat() / dur).coerceIn(0f, 1f) else 0f),
@@ -1056,7 +1097,7 @@ object HomeCache {
             } } } },
         confirmButton={ TextButton(onClick={showQueue=false}){Text("Done")} })
     if (showSleep) AlertDialog(onDismissRequest={showSleep=false},title={Text("Sleep timer")},
-        text={ Column{ listOf(0,5,10,15,30,45,60).forEach{ m -> TextButton(onClick={ player.sleepAt=if(m==0)0 else System.currentTimeMillis()+m*60000L; showSleep=false }){ Text(if(m==0)"Off" else "$m minutes") } } } },
+        text={ Column(Modifier.heightIn(max=360.dp).verticalScroll(rememberScrollState())){ listOf(0,5,10,15,30,45,60).forEach{ m -> TextButton(onClick={ player.sleepAt=if(m==0)0 else System.currentTimeMillis()+m*60000L; showSleep=false }){ Text(if(m==0)"Off" else "$m minutes") } } } },
         confirmButton={ TextButton(onClick={showSleep=false}){Text("Close")} })
     if (showQuality) AlertDialog(onDismissRequest={showQuality=false},title={Text("Audio quality")},
         text={ Column{ listOf("Normal HD" to "Normal","Medium HD" to "Medium","High HD" to "High").forEach{ (label,value) ->
@@ -1065,8 +1106,8 @@ object HomeCache {
             Text("Best available stream is used when a lower quality is not offered.",fontSize=12.sp) } },
         confirmButton={ TextButton(onClick={showQuality=false}){Text("Done")} })
     if (showAdd) AlertDialog(onDismissRequest={showAdd=false},title={Text("Add to playlist")},
-        text={ if(playlists.isEmpty()) Text("Create a playlist in Library first.") else Column{ playlists.forEach{ pl ->
-            TextButton(onClick={ onPlaylists(playlists.map{ if(it.id==pl.id && it.tracks.none{x->x.id==t.id}) it.copy(tracks=it.tracks+t) else it }); showAdd=false }){ Text(pl.name) } } } },
+        text={ if(playlists.isEmpty()) Text("Create a playlist in Library first.") else LazyColumn(Modifier.heightIn(max=360.dp)){ items(playlists){ pl ->
+            TextButton(onClick={ onPlaylists(playlists.map{ if(it.id==pl.id && it.tracks.none{x->x.id==t.id}) it.copy(tracks=it.tracks+t) else it }); showAdd=false }){ Text(pl.name,maxLines=1,overflow=TextOverflow.Ellipsis) } } } },
         confirmButton={ TextButton(onClick={showAdd=false}){Text("Close")} })
 }
 
@@ -1241,7 +1282,7 @@ object HomeCache {
             Image(painterResource(R.drawable.logo), "VIBEIFY logo", Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Crop)
             Spacer(Modifier.width(12.dp))
             Text(if (signUp) "Create your account" else "Welcome back") } },
-        text = { Column {
+        text = { Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
             Text("Sync liked songs, playlists and recently played across devices.", fontSize = 13.sp)
             Spacer(Modifier.height(14.dp))
             OutlinedTextField(email, { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -1250,13 +1291,13 @@ object HomeCache {
                 visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
             error?.let { Spacer(Modifier.height(8.dp)); Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
             if (busy) { Spacer(Modifier.height(12.dp)); CircularProgressIndicator(color = Cobalt) }
-        } },
-        confirmButton = { Column(horizontalAlignment = Alignment.End) {
+            Spacer(Modifier.height(16.dp))
             Button(enabled = !busy && email.isNotBlank() && pass.length >= 6,
                 onClick = { busy = true; error = null
                     if (signUp) Cloud.signUpEmail(email, pass, ::done) else Cloud.signInEmail(email, pass, ::done) },
                 modifier = Modifier.fillMaxWidth().height(50.dp), colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) {
                 Text(if (signUp) "Create account" else "Log in", fontWeight = FontWeight.Bold) }
+            Spacer(Modifier.height(10.dp))
             OutlinedButton(enabled = !busy, modifier = Modifier.fillMaxWidth().height(50.dp),
                 onClick = { busy = true; error = null
                 val act = generateSequence(ctx) { (it as? android.content.ContextWrapper)?.baseContext }
@@ -1265,17 +1306,11 @@ object HomeCache {
                 else done("Google sign in could not start. Please reopen the app.") }) {
                 Text("G  ", fontWeight = FontWeight.Black, color = Cobalt, fontSize = 18.sp)
                 Text("Continue with Google", fontWeight = FontWeight.Bold) }
-            Row {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 TextButton(onClick = { signUp = !signUp }) { Text(if (signUp) "Log in instead" else "Create account") }
                 if (!signUp) TextButton(enabled = email.isNotBlank(), onClick = { busy = true; Cloud.reset(email) {
                     busy = false; error = it ?: "Password reset email sent." } }) { Text("Forgot password") }
             }
         } },
-        dismissButton = { TextButton(onClick = onClose) { Text("Close") } })
+        confirmButton = { TextButton(onClick = onClose) { Text("Close") } })
 }
-
-
-private fun VersionInfo.safe(): VersionInfo = copy(versionName = versionName.orEmpty(), changelog = changelog.orEmpty(), apkUrl = apkUrl.orEmpty())
-
-
-private fun Offset(x: Float, y: Float) = androidx.compose.ui.geometry.Offset.Zero
