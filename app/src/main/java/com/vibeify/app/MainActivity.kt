@@ -56,7 +56,10 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import android.widget.Toast
+import coil.Coil
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import kotlinx.coroutines.*
@@ -96,14 +99,18 @@ class PlayerState(context: Context) {
     // Stable shuffle pick, preloaded into the session window so the
     // notification / lock-screen Next button works in shuffle too.
     private var shuffleNext: Int? = null
-    private var shuffleState by mutableStateOf(false)
+    private var shuffleState by mutableStateOf(
+        ctx.getSharedPreferences("vibeify",0).getBoolean("shuffle", false))
     var shuffle: Boolean
         get() = shuffleState
-        set(v) { shuffleState = v; shuffleNext = if (v) pickShuffleNext() else null; preloadWindow(generation) }
-    private var repeatState by mutableIntStateOf(0) // 0 off, 1 all, 2 one
+        set(v) { shuffleState = v; ctx.getSharedPreferences("vibeify",0).edit().putBoolean("shuffle",v).apply()
+            shuffleNext = if (v) pickShuffleNext() else null; preloadWindow(generation) }
+    private var repeatState by mutableIntStateOf(
+        ctx.getSharedPreferences("vibeify",0).getInt("repeat", 0).coerceIn(0,2)) // 0 off, 1 all, 2 one
     var repeat: Int
         get() = repeatState
-        set(v) { repeatState = v; if (v == 2) clearWindow() else preloadWindow(generation) }
+        set(v) { repeatState = v; ctx.getSharedPreferences("vibeify",0).edit().putInt("repeat",v).apply()
+            if (v == 2) clearWindow() else preloadWindow(generation) }
     var sleepAt by mutableLongStateOf(0L)
     var quality by mutableStateOf(ctx.getSharedPreferences("vibeify",0).getString("quality","High") ?: "High")
     // Smart queue: when the queue ends, similar songs by the same artist
@@ -136,6 +143,38 @@ class PlayerState(context: Context) {
     private var windowEditing = false
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val current: Track? get() = queue.getOrNull(index)
+    // Playback persistence: queue + index + position survive process death.
+    // Restored paused (never autoplays); tapping play resumes at the saved
+    // position via pendingSeekMs in startCurrent().
+    private var pendingSeekMs = 0L
+    init {
+        try {
+            val prefs = ctx.getSharedPreferences("vibeify", 0)
+            val arr = JSONArray(prefs.getString("savedQueue", "[]"))
+            val restored = (0 until arr.length()).map { val o = arr.getJSONObject(it)
+                Track(o.optString("id"), o.optString("title"), o.optString("artist"),
+                    o.optInt("duration"), o.optString("art")) }.filter { it.id.isNotBlank() }
+            val at = prefs.getInt("savedIndex", -1)
+            if (restored.isNotEmpty() && at in restored.indices) {
+                queue = restored; index = at
+                position = prefs.getLong("savedPosition", 0L).coerceAtLeast(0L)
+                pendingSeekMs = position
+                duration = restored[at].duration * 1000L
+                if (shuffle) shuffleNext = pickShuffleNext()
+            }
+        } catch (e: Exception) { }
+    }
+    private fun persistQueue() {
+        try {
+            val arr = JSONArray(); queue.take(200).forEach { arr.put(JSONObject()
+                .put("id", it.id).put("title", it.title).put("artist", it.artist)
+                .put("duration", it.duration).put("art", it.art)) }
+            ctx.getSharedPreferences("vibeify",0).edit()
+                .putString("savedQueue", arr.toString())
+                .putInt("savedIndex", index.coerceAtMost(199))
+                .putLong("savedPosition", position).apply()
+        } catch (e: Exception) { }
+    }
 
     fun connect() {
         if (released || controller != null || connecting) return
@@ -170,8 +209,9 @@ class PlayerState(context: Context) {
                             error = "This song could not play. Please try another song."
                     }
                 })
-                scope.launch { while (true) { try {
+                scope.launch { var ticks = 0; while (true) { try {
                     position = c.currentPosition.coerceAtLeast(0)
+                    if (playing && ++ticks % 20 == 0) persistQueue()
                     if (c.duration > 0) duration = c.duration
                     if (sleepAt in 1..System.currentTimeMillis()) { c.pause(); sleepAt = 0 }
                 } catch (e: Exception) { }
@@ -323,7 +363,7 @@ class PlayerState(context: Context) {
         if (ni == index) return
         val t = queue.getOrNull(ni) ?: return
         if (item?.mediaId != t.id) return
-        index = ni; loading = false
+        index = ni; loading = false; position = 0; pendingSeekMs = 0; persistQueue()
         if (shuffle) shuffleNext = pickShuffleNext()
         error = null; consecutiveFailures = 0
         val gen = ++generation
@@ -334,6 +374,7 @@ class PlayerState(context: Context) {
         if (list.isEmpty() || i !in list.indices) return
         Diagnostics.event("play")
         error = null; consecutiveFailures = 0; queue = list; index = i
+        position = 0; pendingSeekMs = 0; persistQueue()
         if (shuffle) shuffleNext = pickShuffleNext()
         if (controller == null) connect() // tap before service bound: retry bind, startCurrent waits below
         startCurrent()
@@ -361,7 +402,10 @@ class PlayerState(context: Context) {
             try {
                 windowToken++ // cancel preloads for the previous track
                 c.setMediaItem(mediaItem(t, httpsUrl(url))); windowIndices = listOf(index)
-                c.prepare(); c.play(); starting = false // buffering spinner takes over via STATE_BUFFERING
+                c.prepare()
+                if (pendingSeekMs > 3000) c.seekTo(pendingSeekMs)
+                pendingSeekMs = 0; persistQueue()
+                c.play(); starting = false // buffering spinner takes over via STATE_BUFFERING
                 try { onTrackStarted?.invoke(t) } catch (e: Exception) { }
                 preloadWindow(gen)
             } catch (e: Exception) {
@@ -424,7 +468,7 @@ class PlayerState(context: Context) {
                 if (fresh.isEmpty()) { loading = false; return@launch }
                 val firstNew = queue.size
                 queue = queue + fresh
-                index = firstNew
+                index = firstNew; position = 0; pendingSeekMs = 0
                 if (shuffle) shuffleNext = pickShuffleNext()
                 startCurrent()
             } catch (e: Exception) { loading = false }
@@ -443,10 +487,10 @@ class PlayerState(context: Context) {
             else -> return false
         }
         if (shuffle) shuffleNext = pickShuffleNext()
-        startCurrent(); return true
+        position = 0; pendingSeekMs = 0; startCurrent(); return true
     }
-    fun playAt(i: Int) { if (i in queue.indices) { index = i; if (shuffle) shuffleNext = pickShuffleNext(); startCurrent() } }
-    fun removeAt(i: Int) { if (i in queue.indices && i != index) { queue = queue.filterIndexed { j,_ -> j != i }; if (i < index) index--; shuffleNext = if (shuffle) pickShuffleNext() else null; clearWindow(); preloadWindow(generation) } }
+    fun playAt(i: Int) { if (i in queue.indices) { index = i; position = 0; pendingSeekMs = 0; if (shuffle) shuffleNext = pickShuffleNext(); startCurrent() } }
+    fun removeAt(i: Int) { if (i in queue.indices && i != index) { queue = queue.filterIndexed { j,_ -> j != i }; if (i < index) index--; shuffleNext = if (shuffle) pickShuffleNext() else null; persistQueue(); clearWindow(); preloadWindow(generation) } }
     /** Reorder the queue (the playing song itself stays put). */
     fun moveInQueue(from: Int, to: Int) {
         if (from !in queue.indices || to !in queue.indices || from == to || from == index) return
@@ -455,7 +499,7 @@ class PlayerState(context: Context) {
         index = when { from < index && to >= index -> index - 1
             from > index && to <= index -> index + 1 else -> index }
         shuffleNext = if (shuffle) pickShuffleNext() else null
-        clearWindow(); preloadWindow(generation)
+        persistQueue(); clearWindow(); preloadWindow(generation)
     }
     /** Add a song to the end of the queue, or right after the current song. */
     fun addToQueue(t: Track, playNext: Boolean = false) {
@@ -463,7 +507,7 @@ class PlayerState(context: Context) {
         val at = if (playNext) (index + 1).coerceIn(0, queue.size) else queue.size
         queue = queue.toMutableList().also { it.add(at, t) }
         shuffleNext = if (shuffle) pickShuffleNext() else null
-        clearWindow(); preloadWindow(generation)
+        persistQueue(); clearWindow(); preloadWindow(generation)
     }
     fun updateAutoplaySimilar(v: Boolean) { autoplaySimilar = v
         ctx.getSharedPreferences("vibeify",0).edit().putBoolean("autoplaySimilar",v).apply() }
@@ -490,6 +534,7 @@ class PlayerState(context: Context) {
                 else
                     req.setDestinationInExternalFilesDir(ctx, Environment.DIRECTORY_MUSIC, "VIBEIFY/$safeName.m4a")
                 (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+                Toast.makeText(ctx, "Download started", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) { error = "Download could not start." }
         }
     }
@@ -501,7 +546,7 @@ class PlayerState(context: Context) {
             try { c.seekToPreviousMediaItem(); c.play(); return } catch (e: Exception) { }
         }
         val target = pi ?: if (index > 0) index - 1 else return
-        index = target; startCurrent()
+        index = target; position = 0; pendingSeekMs = 0; startCurrent()
     }
     fun seek(ms: Long) { controller?.seekTo(ms); position = ms }
 }
@@ -703,12 +748,17 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 if (Cloud.configLoaded && !Cloud.config.siteEnabled && !Cloud.isAdmin) MaintenanceScreen { showAuth = true }
                 else AnimatedContent(tab, transitionSpec = { fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it/8 } togetherWith fadeOut(tween(160)) }, label = "tab") { t ->
                     when (t) {
-                        0 -> HomeScreen(player, recent)
-                        1 -> SearchScreen(player, libraryScope)
+                        0 -> HomeScreen(player, recent, liked, playlists)
+                        1 -> SearchScreen(player, libraryScope, playlists)
                         2 -> DiscoverScreen(player)
                         else -> LibraryScreen(player, liked, recent, playlists,
                             onPlaylists = { updatePlaylists(it) },
-                            onAuth = { showAuth = true }, onSignOut = { signOut() })
+                            onAuth = { showAuth = true }, onSignOut = { signOut() },
+                            scope = libraryScope,
+                            onClearRecent = { recent = emptyList()
+                                saveTracks(ctx, "recent", libraryScope, emptyList())
+                                Cloud.syncLibrary(ctx, scopeUid(), liked, playlists,
+                                    emptyList(), setOf("recent")) })
                     }
                 }
             }
@@ -817,7 +867,8 @@ object HomeCache {
     }
 }
 
-@Composable fun HomeScreen(player: PlayerState, recent: List<Track> = emptyList()) {
+@Composable fun HomeScreen(player: PlayerState, recent: List<Track> = emptyList(),
+    liked: List<Track> = emptyList(), playlists: List<Playlist> = emptyList()) {
     val ctx = LocalContext.current
     remember { HomeCache.load(ctx); true }
     var sections by remember { mutableStateOf(HomeCache.sections) }
@@ -832,8 +883,9 @@ object HomeCache {
         // keeps them instead of blanking Home.
         loading = sections.isEmpty()
         var fresh = sections; var loaded = 0
-        val queries = linkedMapOf("Trending Music" to "arijit singh", "Romantic" to "romantic hindi songs",
-            "Punjabi Hits" to "punjabi songs", "English" to "english songs", "New Releases" to "new hindi songs")
+        val queries = linkedMapOf("Trending Music" to "arijit singh", "Popular Songs" to "top hindi songs",
+            "Romantic" to "romantic hindi songs", "Punjabi Hits" to "punjabi songs",
+            "English" to "english songs", "New Releases" to "new hindi songs")
         coroutineScope { queries.forEach { (title, q) -> launch(Dispatchers.IO) {
             var tracks = Api.search(q); if (tracks.isEmpty()) tracks = Api.search("hindi songs")
             withContext(Dispatchers.Main) {
@@ -850,6 +902,33 @@ object HomeCache {
         }
         loading = false
     }
+    // Artwork prefetch (bounded, skipped in data saver): warm Coil's cache
+    // for the first rows so scrolling Home does not pop images in late.
+    LaunchedEffect(sections, player.dataSaver) {
+        if (!player.dataSaver && sections.isNotEmpty()) {
+            val loader = Coil.imageLoader(ctx)
+            sections.values.flatten().distinctBy { it.id }.take(24).forEach { t ->
+                if (t.art.isNotBlank()) loader.enqueue(
+                    ImageRequest.Builder(ctx).data(t.art).build())
+            }
+        }
+    }
+    // Personalised rows derived on-device from liked/recent artists and
+    // the sections already loaded - no extra API calls, nothing uploaded.
+    val seedArtists = (recent + liked).map {
+        it.artist.substringBefore(",").substringBefore("&").trim() }
+        .filter { it.isNotBlank() }.distinct().take(3)
+    val allSectionTracks = sections.values.flatten().distinctBy { it.id }
+    val madeForYou = if (seedArtists.isEmpty()) emptyList() else allSectionTracks.filter { t ->
+        seedArtists.any { a -> t.artist.contains(a, ignoreCase = true) } &&
+            recent.none { it.id == t.id } }.take(15)
+    val heardIds = (recent + liked).map { it.id }.toSet()
+    val recommended = allSectionTracks.filter { it.id !in heardIds }
+        .sortedBy { it.id.hashCode() }.take(15)
+    val popularArtists = allSectionTracks.groupBy {
+        it.artist.substringBefore(",").substringBefore("&").trim() }
+        .filterKeys { it.isNotBlank() }.entries
+        .sortedByDescending { it.value.size }.take(12)
     LazyColumn(Modifier.fillMaxSize()) {
         item { Header() }
         item {
@@ -905,13 +984,70 @@ object HomeCache {
             }
         }
         if (recent.isNotEmpty()) { item { SectionTitle("Recently Played") }; item { TrackRow(recent, player) } }
+        if (madeForYou.isNotEmpty()) {
+            item { SectionTitle("Made For You") }; item { TrackRow(madeForYou, player) } }
+        if (playlists.any { it.tracks.isNotEmpty() }) {
+            item { SectionTitle("Your Playlists") }
+            item { LazyRow(contentPadding = PaddingValues(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                items(playlists.filter { it.tracks.isNotEmpty() }, key = { it.id }) { pl ->
+                    Column(Modifier.width(150.dp)
+                        .semantics(mergeDescendants = true) { role = Role.Button
+                            contentDescription = "Play playlist ${pl.name}" }
+                        .clickable { player.play(pl.tracks, 0) }) {
+                        Artwork(pl.tracks.first().art,
+                            Modifier.size(150.dp).clip(RoundedCornerShape(18.dp)))
+                        Spacer(Modifier.height(8.dp))
+                        Text(pl.name, color = Color.White, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text("${pl.tracks.size} songs", color = Muted, fontSize = 12.sp)
+                    }
+                } } }
+        }
+        if (popularArtists.isNotEmpty()) {
+            item { SectionTitle("Popular Artists") }
+            item { LazyRow(contentPadding = PaddingValues(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                items(popularArtists, key = { it.key }) { (artist, tracks) ->
+                    Column(Modifier.width(92.dp)
+                        .semantics(mergeDescendants = true) { role = Role.Button
+                            contentDescription = "Play songs by $artist" }
+                        .clickable { player.play(tracks, 0) },
+                        horizontalAlignment = Alignment.CenterHorizontally) {
+                        Artwork(tracks.first().art,
+                            Modifier.size(84.dp).clip(CircleShape))
+                        Spacer(Modifier.height(6.dp))
+                        Text(artist, color = Color.White, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold)
+                    }
+                } } }
+        }
         sections.forEach { (title, tracks) ->
             if (tracks.isNotEmpty()) {
                 item { SectionTitle(title) }
                 item { TrackRow(tracks, player) }
             }
         }
+        if (recommended.isNotEmpty() && sections.isNotEmpty()) {
+            item { SectionTitle(if (seedArtists.isEmpty()) "Recommended" else "Recommended For You") }
+            item { TrackRow(recommended, player) } }
         item { Spacer(Modifier.height(24.dp)) }
+    }
+}
+
+@Composable fun SkeletonRows() {
+    Column(Modifier.padding(20.dp)) {
+        repeat(6) { Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
+                .background(Card.copy(alpha = .6f)))
+            Spacer(Modifier.width(12.dp))
+            Column { Box(Modifier.fillMaxWidth(.7f).height(14.dp)
+                    .clip(RoundedCornerShape(7.dp)).background(Card.copy(alpha = .6f)))
+                Spacer(Modifier.height(8.dp))
+                Box(Modifier.fillMaxWidth(.45f).height(12.dp)
+                    .clip(RoundedCornerShape(6.dp)).background(Card.copy(alpha = .45f))) }
+        }; Spacer(Modifier.height(16.dp)) }
     }
 }
 
@@ -954,14 +1090,29 @@ object HomeCache {
 }
 
 @Composable fun TrackList(tracks: List<Track>, player: PlayerState) {
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 28.dp)) {
-        itemsIndexed(tracks, key = { i, t -> t.id + "#" + i }) { i, _ ->
+    // Paginated rendering: 30 rows first, more as the end approaches, so
+    // a 100-result search never composes every row up front. The queue
+    // still receives the full list when a row is tapped.
+    var visible by remember(tracks) { mutableIntStateOf(30) }
+    val listState = rememberLazyListState()
+    LaunchedEffect(listState, tracks) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+            .collect { last -> if (last >= visible - 5 && visible < tracks.size)
+                visible = (visible + 30).coerceAtMost(tracks.size) }
+    }
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 28.dp)) {
+        itemsIndexed(tracks.take(visible), key = { i, t -> t.id + "#" + i }) { i, _ ->
             TrackListItem(tracks, i, player)
         }
+        if (visible < tracks.size) item {
+            Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Accent, modifier = Modifier.size(22.dp)) } }
     }
 }
 
-@Composable fun SearchScreen(player: PlayerState, scope: String = "guest") {
+@Composable fun SearchScreen(player: PlayerState, scope: String = "guest",
+    playlists: List<Playlist> = emptyList()) {
     var q by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Track>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
@@ -971,6 +1122,8 @@ object HomeCache {
     val uiScope = rememberCoroutineScope()
     var searchJob by remember { mutableStateOf<Job?>(null) }
     var searchedFor by remember { mutableStateOf<String?>(null) }
+    var filter by remember { mutableStateOf("All") }
+    var apiDown by remember { mutableStateOf(false) }
     // One cancellable job per query: typing a new query cancels the
     // in-flight request instead of letting stale results land later.
     fun runSearch(query: String, recordHistory: Boolean) {
@@ -985,6 +1138,9 @@ object HomeCache {
         searchJob = uiScope.launch {
             val r = withContext(Dispatchers.IO) { Api.search(clean) }
             results = r; searching = false
+            // Health probe only on an empty result, to tell "no match"
+            // apart from "the music service is unreachable right now".
+            apiDown = r.isEmpty() && !withContext(Dispatchers.IO) { Api.health() }
         }
     }
     fun go(query: String) = runSearch(query, recordHistory = true)
@@ -1017,16 +1173,80 @@ object HomeCache {
                 AssistChip(onClick = { q = chip; go(chip) }, label = { Text(chip) }, modifier = Modifier.padding(end = 8.dp))
             }
         }
+        Row(Modifier.padding(horizontal = 20.dp).horizontalScroll(rememberScrollState())) {
+            listOf("All", "Songs", "Artists", "Playlists").forEach { f ->
+                FilterChip(selected = filter == f, onClick = { filter = f },
+                    label = { Text(f) }, modifier = Modifier.padding(end = 8.dp))
+            }
+        }
+        // Live suggestions from history, popular terms and current results.
+        val suggestions = if (q.trim().length < 2) emptyList() else
+            (history + listOf("Arijit Singh", "Punjabi", "Romantic", "English Hits", "Old Gold", "Workout") +
+                results.flatMap { listOf(it.title,
+                    it.artist.substringBefore(",").substringBefore("&").trim()) })
+                .distinctBy { it.lowercase() }
+                .filter { it.contains(q.trim(), ignoreCase = true) &&
+                    !it.equals(q.trim(), ignoreCase = true) }.take(6)
+        if (suggestions.isNotEmpty()) Row(
+            Modifier.padding(20.dp, 8.dp, 20.dp, 0.dp).horizontalScroll(rememberScrollState())) {
+            suggestions.forEach { sug ->
+                AssistChip(onClick = { q = sug; go(sug) },
+                    label = { Text(sug, maxLines = 1) },
+                    leadingIcon = { Icon(Icons.Default.Search, null, Modifier.size(16.dp)) },
+                    modifier = Modifier.padding(end = 8.dp))
+            }
+        }
         // Bounded, scrolling area: unbounded history rows / a fillMaxSize
         // list inside this Column overflowed small screens and clipped.
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
-                searching -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) }
+                searching && results.isEmpty() -> SkeletonRows()
+                filter == "Playlists" -> {
+                    val matches = playlists.filter { q.isBlank() ||
+                        it.name.contains(q.trim(), ignoreCase = true) }
+                    if (matches.isEmpty()) Text(
+                        "No playlists match. Create one in Library.",
+                        color = Muted, modifier = Modifier.padding(20.dp))
+                    else LazyColumn(Modifier.fillMaxSize()) {
+                        items(matches, key = { it.id }) { pl ->
+                            Row(Modifier.fillMaxWidth()
+                                .clickable { if (pl.tracks.isNotEmpty()) player.play(pl.tracks, 0) }
+                                .padding(20.dp, 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.size(52.dp).clip(RoundedCornerShape(14.dp))
+                                    .background(Cobalt.copy(.45f)), contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Default.QueueMusic, null, tint = Color.White) }
+                                Spacer(Modifier.width(12.dp))
+                                Column { Text(pl.name, color = Color.White, fontWeight = FontWeight.Bold,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${pl.tracks.size} songs", color = Muted, fontSize = 12.sp) }
+                            }
+                        }
+                    }
+                }
+                results.isNotEmpty() && filter == "Artists" -> {
+                    val byArtist = results.groupBy {
+                        it.artist.substringBefore(",").substringBefore("&").trim() }
+                        .filterKeys { it.isNotBlank() }.entries
+                        .sortedByDescending { it.value.size }
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        items(byArtist, key = { it.key }) { (artist, tracks) ->
+                            Row(Modifier.fillMaxWidth().clickable { player.play(tracks, 0) }
+                                .padding(20.dp, 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Artwork(tracks.first().art, Modifier.size(52.dp).clip(CircleShape))
+                                Spacer(Modifier.width(12.dp))
+                                Column { Text(artist, color = Color.White, fontWeight = FontWeight.Bold,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${tracks.size} songs", color = Muted, fontSize = 12.sp) }
+                            }
+                        }
+                    }
+                }
                 results.isNotEmpty() -> TrackList(results, player)
                 searchedFor != null -> Column(Modifier.fillMaxWidth().padding(32.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("No songs found.", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                    Text("Try a different spelling, or check your internet connection.", color = Muted)
+                    Text(if (apiDown) "The music service is unreachable right now. Please try again in a little while."
+                        else "Try a different spelling, or check your internet connection.", color = Muted)
                     Spacer(Modifier.height(14.dp))
                     Button(onClick = { searchedFor?.let { runSearch(it, recordHistory = false) } },
                         colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) { Text("Try again") } }
@@ -1058,8 +1278,9 @@ object HomeCache {
     Column(Modifier.fillMaxSize()) {
         Header(); SectionTitle("Discover")
         val moods = listOf("Romantic" to Color(0xFF8E2A4E), "Party" to Color(0xFF6A3DF0), "Sad" to Color(0xFF274060),
-            "Punjabi" to Color(0xFFB45A12), "Workout" to Color(0xFF14663F), "Old Gold" to Color(0xFF7A5A12))
-        LazyVerticalGrid(GridCells.Fixed(2), Modifier.padding(horizontal = 20.dp).height(270.dp),
+            "Punjabi" to Color(0xFFB45A12), "Workout" to Color(0xFF14663F), "Old Gold" to Color(0xFF7A5A12),
+            "Tamil" to Color(0xFF0E5A6D), "Hip-Hop" to Color(0xFF4A2E12))
+        LazyVerticalGrid(GridCells.Fixed(2), Modifier.padding(horizontal = 20.dp).height(360.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             items(moods) { (name, color) ->
                 Box(Modifier.height(78.dp).clip(RoundedCornerShape(20.dp))
@@ -1073,8 +1294,7 @@ object HomeCache {
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
-                loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = Accent) }
+                loading -> SkeletonRows()
                 tracks.isNotEmpty() -> TrackList(tracks, player)
                 mood != null -> Text("Songs could not load. Check your internet connection and pick the mood again.",
                     color = Muted, modifier = Modifier.padding(20.dp))
@@ -1086,7 +1306,8 @@ object HomeCache {
 
 @Composable fun LibraryScreen(player: PlayerState, liked: List<Track>, recent: List<Track>,
     playlists: List<Playlist>, onPlaylists: (List<Playlist>) -> Unit, onAuth: () -> Unit,
-    onSignOut: () -> Unit = {}) {
+    onSignOut: () -> Unit = {}, scope: String = "guest",
+    onClearRecent: () -> Unit = {}) {
     var selected by remember { mutableStateOf<Playlist?>(null) }
     var creating by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
@@ -1095,6 +1316,18 @@ object HomeCache {
     var transferMsg by remember { mutableStateOf<String?>(null) }
     var pasteJson by remember { mutableStateOf("") }
     val libCtx = LocalContext.current
+    var renaming by remember { mutableStateOf<Playlist?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    // Followed artists, stored per account scope on this device.
+    var followed by remember(scope) { mutableStateOf(
+        (libCtx.getSharedPreferences("vibeify",0)
+            .getString("followedArtists:$scope", "") ?: "")
+            .split("\n").filter { it.isNotBlank() }) }
+    fun toggleFollow(artist: String) {
+        followed = if (artist in followed) followed - artist else followed + artist
+        libCtx.getSharedPreferences("vibeify",0).edit()
+            .putString("followedArtists:$scope", followed.joinToString("\n")).apply()
+    }
     fun applyImport(text: String) {
         val (imported, err) = PlaylistTransfer.parseImport(text)
         if (err != null) { transferMsg = err; return }
@@ -1177,16 +1410,56 @@ object HomeCache {
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
             }
         }
-        items(playlists, key = { it.id }) { pl ->
+        itemsIndexed(playlists, key = { _, pl -> pl.id }) { pi, pl ->
             Row(Modifier.fillMaxWidth().clickable{ selected=pl }.padding(20.dp,10.dp),verticalAlignment=Alignment.CenterVertically){
                 Box(Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)).background(Cobalt.copy(.45f)),contentAlignment=Alignment.Center){ Icon(Icons.Default.QueueMusic,null,tint=Color.White) }
                 Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)){ Text(pl.name,color=Color.White,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis); Text("${pl.tracks.size} songs",color=Muted,fontSize=12.sp) }
-                IconButton(onClick={ onPlaylists(playlists.filter{it.id!=pl.id}) }){ Icon(Icons.Default.Delete,"Delete",tint=Muted) }
+                IconButton(onClick={ val l=playlists.toMutableList(); val it2=l.removeAt(pi); l.add(pi-1,it2); onPlaylists(l) },
+                    enabled=pi>0, modifier=Modifier.size(36.dp)){ Icon(Icons.Default.KeyboardArrowUp,"Move playlist up",tint=Muted) }
+                IconButton(onClick={ val l=playlists.toMutableList(); val it2=l.removeAt(pi); l.add(pi+1,it2); onPlaylists(l) },
+                    enabled=pi<playlists.lastIndex, modifier=Modifier.size(36.dp)){ Icon(Icons.Default.KeyboardArrowDown,"Move playlist down",tint=Muted) }
+                IconButton(onClick={ renaming=pl; renameText=pl.name }, modifier=Modifier.size(36.dp)){ Icon(Icons.Default.Edit,"Rename playlist",tint=Muted) }
+                IconButton(onClick={ onPlaylists(playlists.filter{it.id!=pl.id}) }, modifier=Modifier.size(36.dp)){ Icon(Icons.Default.Delete,"Delete",tint=Muted) }
             }
         }
         if (recent.isNotEmpty()) {
-            item { SectionTitle("Recently Played") }
+            item { Row(Modifier.padding(end=8.dp), verticalAlignment=Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { SectionTitle("Recently Played") }
+                TextButton(onClick=onClearRecent) { Text("Clear history") } } }
             item { TrackRow(recent,player) }
+        }
+        // Followed artists + follow suggestions from your own library.
+        val libraryArtists = (liked + recent).groupBy {
+            it.artist.substringBefore(",").substringBefore("&").trim() }
+            .filterKeys { it.isNotBlank() }.entries
+            .sortedByDescending { it.value.size }.take(12)
+        if (libraryArtists.isNotEmpty() || followed.isNotEmpty()) {
+            item { SectionTitle("Artists") }
+            items(libraryArtists, key = { "artist#" + it.key }) { (artist, tracks) ->
+                Row(Modifier.fillMaxWidth().padding(20.dp,8.dp),verticalAlignment=Alignment.CenterVertically){
+                    Artwork(tracks.first().art,Modifier.size(48.dp).clip(CircleShape)
+                        .clickable{ player.play(tracks.distinctBy{it.id},0) })
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f).clickable{ player.play(tracks.distinctBy{it.id},0) }){
+                        Text(artist,color=Color.White,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Text("${tracks.distinctBy{it.id}.size} songs in your library",color=Muted,fontSize=12.sp) }
+                    if (artist in followed)
+                        OutlinedButton(onClick={ toggleFollow(artist) }){ Text("Following") }
+                    else Button(onClick={ toggleFollow(artist) },
+                        colors=ButtonDefaults.buttonColors(containerColor=Cobalt)){ Text("Follow") }
+                }
+            }
+            val followedOnly = followed.filter { f -> libraryArtists.none { it.key == f } }
+            items(followedOnly, key = { "followed#" + it }) { artist ->
+                Row(Modifier.fillMaxWidth().padding(20.dp,8.dp),verticalAlignment=Alignment.CenterVertically){
+                    Box(Modifier.size(48.dp).clip(CircleShape).background(Cobalt.copy(.45f)),
+                        contentAlignment=Alignment.Center){ Icon(Icons.Default.Person,null,tint=Color.White) }
+                    Spacer(Modifier.width(12.dp))
+                    Text(artist,color=Color.White,fontWeight=FontWeight.Bold,
+                        maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f))
+                    OutlinedButton(onClick={ toggleFollow(artist) }){ Text("Following") }
+                }
+            }
         }
         item { Spacer(Modifier.height(10.dp)) }
         if (liked.isEmpty()) item {
@@ -1199,10 +1472,21 @@ object HomeCache {
         item { Spacer(Modifier.height(24.dp)) }
     }
     selected?.let { pl -> AlertDialog(onDismissRequest={selected=null},title={Text(pl.name)},
-        text={ if(pl.tracks.isEmpty()) Text("No songs yet. Add songs from the player.") else LazyColumn(Modifier.heightIn(max=360.dp)){ itemsIndexed(pl.tracks){ i,tr ->
-            Row(Modifier.fillMaxWidth().clickable{ player.play(pl.tracks,i); selected=null }.padding(vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
+        text={ if(pl.tracks.isEmpty()) Text("No songs yet. Add songs from the player.") else LazyColumn(Modifier.heightIn(max=360.dp)){ itemsIndexed(pl.tracks, key={i,tr->tr.id+"#"+i}){ i,tr ->
+            fun updateTracks(nt: List<Track>) { val upd = pl.copy(tracks=nt); selected = upd
+                onPlaylists(playlists.map{ if(it.id==upd.id) upd else it }) }
+            Row(Modifier.fillMaxWidth().padding(vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
+                Row(Modifier.weight(1f).clickable{ player.play(pl.tracks,i); selected=null },
+                    verticalAlignment=Alignment.CenterVertically){
                 Artwork(tr.art,Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)))
-                Spacer(Modifier.width(10.dp)); Column(Modifier.weight(1f)){ Text(tr.title,maxLines=1,overflow=TextOverflow.Ellipsis); Text(tr.artist,maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=12.sp) } } } } },
+                Spacer(Modifier.width(10.dp)); Column(Modifier.weight(1f)){ Text(tr.title,maxLines=1,overflow=TextOverflow.Ellipsis); Text(tr.artist,maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=12.sp) } }
+                IconButton(onClick={ val l=pl.tracks.toMutableList(); val x=l.removeAt(i); l.add(i-1,x); updateTracks(l) },
+                    enabled=i>0, modifier=Modifier.size(34.dp)){ Icon(Icons.Default.KeyboardArrowUp,"Move song up") }
+                IconButton(onClick={ val l=pl.tracks.toMutableList(); val x=l.removeAt(i); l.add(i+1,x); updateTracks(l) },
+                    enabled=i<pl.tracks.lastIndex, modifier=Modifier.size(34.dp)){ Icon(Icons.Default.KeyboardArrowDown,"Move song down") }
+                IconButton(onClick={ updateTracks(pl.tracks.filterIndexed{j,_->j!=i}) },
+                    modifier=Modifier.size(34.dp)){ Icon(Icons.Default.Close,"Remove from playlist") }
+            } } } },
         confirmButton={ TextButton(onClick={ if(pl.tracks.isNotEmpty()) player.play(pl.tracks,0); selected=null }){ Text("Play") } },
         dismissButton={ TextButton(onClick={selected=null}){ Text("Close") } }) }
     if (showParty) PartyDialog(player) { showParty = false }
@@ -1242,9 +1526,15 @@ object HomeCache {
                 Text(it, color=Accent, fontSize=13.sp) }
         } },
         confirmButton={ TextButton(onClick={showTransfer=false}){ Text("Close") } })
+    renaming?.let { pl -> AlertDialog(onDismissRequest={renaming=null},title={Text("Rename playlist")},
+        text={ OutlinedTextField(renameText,{renameText=it.take(80)},label={Text("Playlist name")},singleLine=true) },
+        confirmButton={ TextButton(onClick={ if(renameText.isNotBlank()){
+            onPlaylists(playlists.map{ if(it.id==pl.id) it.copy(name=renameText.trim()) else it })
+            transferMsg = "Playlist renamed."; renaming=null } }){ Text("Save") } },
+        dismissButton={ TextButton(onClick={renaming=null}){ Text("Cancel") } }) }
     if (creating) AlertDialog(onDismissRequest={creating=false},title={Text("Create playlist")},
         text={ OutlinedTextField(newName,{newName=it.take(80)},label={Text("Playlist name")},singleLine=true) },
-        confirmButton={ TextButton(onClick={ if(newName.isNotBlank() && playlists.size < 100){ onPlaylists(listOf(Playlist(System.currentTimeMillis().toString(),newName.trim(),"",emptyList(),System.currentTimeMillis()))+playlists); newName=""; creating=false } }){ Text("Create") } },
+        confirmButton={ TextButton(onClick={ if(newName.isNotBlank() && playlists.size < 100){ onPlaylists(listOf(Playlist(System.currentTimeMillis().toString(),newName.trim(),"",emptyList(),System.currentTimeMillis()))+playlists); transferMsg="Playlist created."; newName=""; creating=false } }){ Text("Create") } },
         dismissButton={ TextButton(onClick={creating=false}){ Text("Cancel") } })
 }
 
@@ -1291,6 +1581,8 @@ object HomeCache {
     var showQuality by remember { mutableStateOf(false) }
     var showAdd by remember { mutableStateOf(false) }
     var showParty by remember { mutableStateOf(false) }
+    var showDetails by remember { mutableStateOf(false) }
+    val playerCtx = LocalContext.current
     val artScale by animateFloatAsState(if (player.playing) 1f else .94f, tween(450), label="art")
     Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding().navigationBarsPadding()) {
         // Apple Music style: in lyrics mode the artwork bleeds across the
@@ -1413,10 +1705,27 @@ object HomeCache {
                 IconButton(onClick = { showQuality = true }) { Icon(Icons.Default.HighQuality, "Quality and data saver", tint = if (player.dataSaver) Accent else Color.White) }
                 IconButton(onClick = { showParty = true }) { Icon(Icons.Default.Groups, "Listen together", tint = if (Party.code != null) Accent else Color.White) }
                 IconButton(onClick = { showLyrics = !showLyrics }) { Icon(Icons.Default.Lyrics, "Lyrics", tint = if (showLyrics) Accent else Color.White) }
+                IconButton(onClick = { shareText(playerCtx, t.title,
+                    "${t.title} by ${t.artist} - listen on VIBEIFY") }) {
+                    Icon(Icons.Default.Share, "Share song", tint = Color.White) }
+                IconButton(onClick = { showDetails = true }) {
+                    Icon(Icons.Default.Info, "Song details", tint = Color.White) }
             }
             }
         }
     }
+    if (showDetails) AlertDialog(onDismissRequest={showDetails=false},
+        title={Text("Song details")},
+        text={ Column {
+            Text(t.title, fontWeight=FontWeight.Black, fontSize=18.sp)
+            Spacer(Modifier.height(10.dp))
+            Text("Artist: ${t.artist}")
+            Text("Duration: ${fmt((if (player.duration>0) player.duration else t.duration*1000L))}")
+            Text("Quality: HD")
+            Text("Queue: song ${player.index+1} of ${player.queue.size}")
+            Text(if (liked.any{it.id==t.id}) "In your Liked Songs" else "Not in Liked Songs yet")
+        } },
+        confirmButton={ TextButton(onClick={showDetails=false}){Text("Close")} })
     if (showParty) PartyDialog(player) { showParty = false }
     if (showQueue) AlertDialog(onDismissRequest={showQueue=false},title={Text("Up next")},
         text={ Column{
@@ -1656,7 +1965,7 @@ object HomeCache {
                 progress >= start && progress < end
             withStyle(SpanStyle(color = color,
                 shadow = if (glow) Shadow(Color.White.copy(
-                    alpha = if (style == "Glow") .9f else .55f), androidx.compose.ui.geometry.Offset(0f, 0f),
+                    alpha = if (style == "Glow") .9f else .55f), Offset(0f, 0f),
                     if (style == "Glow") 36f else 24f) else null)) {
                 append(word)
             }
