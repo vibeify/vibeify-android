@@ -1,6 +1,6 @@
 package com.vibeify.app
 
-import android.app.Activity
+import android.app.Activity; import androidx.compose.foundation.layout.Column
 import android.app.DownloadManager
 import android.os.Environment
 import android.content.ComponentName
