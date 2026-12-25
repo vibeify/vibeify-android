@@ -40,9 +40,9 @@ jobs:
             build:
               runs-on: ubuntu-latest
               env:
-                KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-                KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-                KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+                KEYSTORE_PASSWORD: @@ secrets.KEYSTORE_PASSWORD ##
+                KEY_PASSWORD: @@ secrets.KEY_PASSWORD ##
+                KEY_ALIAS: @@ secrets.KEY_ALIAS ##
               steps:
                 - uses: actions/checkout@v4
                 - uses: actions/setup-java@v4
@@ -52,7 +52,7 @@ jobs:
                 - uses: gradle/actions/setup-gradle@v4
                 - name: Decode keystore
                   env:
-                    KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+                    KEYSTORE_BASE64: @@ secrets.KEYSTORE_BASE64 ##
                   run: |
                     test -n "$KEYSTORE_BASE64"
                     echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/vibeify-release.jks"
@@ -71,7 +71,7 @@ jobs:
                   with:
                     name: VIBEIFY-APK
                     path: VIBEIFY.apk
-          '''
+          '''.replace('@@','$'+'{{').replace('##','}}')
           pathlib.Path('.github/workflows/build-apk.yml').write_text(build)
           publish='''name: Publish VIBEIFY APK Release
           on:
@@ -85,7 +85,7 @@ jobs:
               steps:
                 - name: Download latest successful build artifact
                   env:
-                    GH_TOKEN: ${{ github.token }}
+                    GH_TOKEN: @@ github.token ##
                   run: |
                     RUN_ID=$(gh run list --repo vibeify/vibeify-android --workflow build-apk.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
                     echo "Build run: $RUN_ID"
@@ -94,14 +94,14 @@ jobs:
                     ls -lh VIBEIFY.apk
                 - name: Create or update v4.4 release
                   env:
-                    GH_TOKEN: ${{ github.token }}
+                    GH_TOKEN: @@ github.token ##
                   run: |
                     if gh release view v4.4 --repo vibeify/vibeify-android >/dev/null 2>&1; then
                       gh release upload v4.4 VIBEIFY.apk --repo vibeify/vibeify-android --clobber
                     else
                       gh release create v4.4 VIBEIFY.apk --repo vibeify/vibeify-android --title "VIBEIFY 4.4" --notes "VIBEIFY v4.4 (versionCode 9) signed release APK."
                     fi
-          '''
+          '''.replace('@@','$'+'{{').replace('##','}}')
           pathlib.Path('.github/workflows/publish-apk.yml').write_text(publish)
           print('done')
           PY
