@@ -1965,7 +1965,7 @@ object HomeCache {
                 progress >= start && progress < end
             withStyle(SpanStyle(color = color,
                 shadow = if (glow) Shadow(Color.White.copy(
-                    alpha = if (style == "Glow") .9f else .55f), Offset(0f, 0f),
+                    alpha = if (style == "Glow") .9f else .55f), androidx.compose.ui.geometry.Offset(0f, 0f),
                     if (style == "Glow") 36f else 24f) else null)) {
                 append(word)
             }
