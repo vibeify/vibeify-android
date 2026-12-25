@@ -1,5 +1,4 @@
 package com.vibeify.app
-import androidx.compose.ui.geometry.Offset
 
 import android.app.Activity
 import android.app.DownloadManager
@@ -41,6 +40,7 @@ import androidx.compose.ui.unit.*
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -76,40 +76,88 @@ class PlayerState(val ctx: Context) {
     var repeat by mutableIntStateOf(0) // 0 off, 1 all, 2 one
     var sleepAt by mutableLongStateOf(0L)
     var quality by mutableStateOf(ctx.getSharedPreferences("vibeify",0).getString("quality","High") ?: "High")
+    var error by mutableStateOf<String?>(null)
     var onTrackStarted: ((Track) -> Unit)? = null
+    private var generation = 0
+    private var consecutiveFailures = 0
+    private var connecting = false
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val current: Track? get() = queue.getOrNull(index)
 
     fun connect() {
+        if (controller != null || connecting) return
+        connecting = true
         val token = SessionToken(ctx, ComponentName(ctx, PlaybackService::class.java))
         val future = MediaController.Builder(ctx, token).buildAsync()
         future.addListener({
-            val c = future.get(); controller = c
-            c.addListener(object : Player.Listener {
-                override fun onIsPlayingChanged(p: Boolean) { playing = p }
-                override fun onPlaybackStateChanged(s: Int) {
-                    if (s == Player.STATE_ENDED) next(auto = true)
-                    duration = c.duration.coerceAtLeast(0)
-                }
-            })
-            scope.launch { while (true) { position = c.currentPosition; if (c.duration > 0) duration = c.duration; if (sleepAt in 1..System.currentTimeMillis()) { c.pause(); sleepAt = 0 }; delay(500) } }
+            // future.get() throws if the service connection failed; never let
+            // that crash the app - show a message and allow a later retry.
+            connecting = false
+            val c = try { future.get() } catch (e: Exception) {
+                error = "Player could not start. Please reopen the app."; null }
+            if (c != null) {
+                controller = c
+                c.addListener(object : Player.Listener {
+                    override fun onIsPlayingChanged(p: Boolean) { playing = p; if (p) { error = null; consecutiveFailures = 0 } }
+                    override fun onPlaybackStateChanged(s: Int) {
+                        if (s == Player.STATE_ENDED) next(auto = true)
+                        if (c.duration > 0) duration = c.duration
+                    }
+                    override fun onPlayerError(e: PlaybackException) {
+                        // A bad stream/decoder must skip, not crash or hang.
+                        loading = false; playing = false
+                        if (++consecutiveFailures < 3 && queue.size > 1) advance()
+                        else error = "This song could not play. Please try another song."
+                    }
+                })
+                scope.launch { while (true) { try {
+                    position = c.currentPosition.coerceAtLeast(0)
+                    if (c.duration > 0) duration = c.duration
+                    if (sleepAt in 1..System.currentTimeMillis()) { c.pause(); sleepAt = 0 }
+                } catch (e: Exception) { }; delay(500) } }
+            }
         }, MoreExecutors.directExecutor())
     }
-    fun play(list: List<Track>, i: Int) { queue = list; index = i; startCurrent() }
+    fun play(list: List<Track>, i: Int) {
+        if (list.isEmpty() || i !in list.indices) return
+        error = null; consecutiveFailures = 0; queue = list; index = i
+        if (controller == null) connect() // tap before service bound: retry bind, startCurrent waits below
+        startCurrent()
+    }
     private fun startCurrent() {
-        val t = current ?: return; val c = controller ?: return
+        val t = current ?: return
+        val gen = ++generation
         loading = true
         scope.launch {
+            // Wait briefly for the MediaController if the user tapped before
+            // the service finished binding (previously the tap did nothing).
+            var c = controller; var waited = 0
+            while (c == null && waited < 5000) { delay(150); waited += 150; c = controller }
+            if (gen != generation) return@launch
+            if (c == null) { loading = false; error = "Player is still starting. Please tap again."; return@launch }
             val url = withContext(Dispatchers.IO) { try { Api.saavn.stream(t.id).url } catch (e: Exception) { null } }
+            if (gen != generation) return@launch // a newer tap superseded this one
             loading = false
-            if (url.isNullOrBlank()) { next(); return@launch }
-            // Custom cache key = track id, so the on-phone song cache hits even
-            // when the stream URL changes between plays.
-            val item = MediaItem.Builder().setUri(url).setMediaId(t.id).setCustomCacheKey(t.id)
-                .setMediaMetadata(MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist)
-                    .setAlbumTitle("VIBEIFY").setArtworkUri(Uri.parse(t.art))
-                    .setIsPlayable(true).build()).build()
-            c.setMediaItem(item); c.prepare(); c.play(); onTrackStarted?.invoke(t)
+            if (url.isNullOrBlank() || !(url.startsWith("http://") || url.startsWith("https://"))) {
+                // Bounded skip: never loop forever through a dead queue.
+                if (++consecutiveFailures < 3 && queue.size > 1) advance()
+                else error = "This song could not play. Please check your internet and try again."
+                return@launch
+            }
+            try {
+                // Custom cache key = track id, so the on-phone song cache hits
+                // even when the stream URL changes between plays. Blank artwork
+                // is omitted entirely (no empty Uri in metadata/notification).
+                val meta = MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist)
+                    .setAlbumTitle("VIBEIFY").setIsPlayable(true)
+                if (t.art.isNotBlank()) meta.setArtworkUri(Uri.parse(t.art))
+                val item = MediaItem.Builder().setUri(url).setMediaId(t.id)
+                    .setCustomCacheKey(t.id).setMediaMetadata(meta.build()).build()
+                c.setMediaItem(item); c.prepare(); c.play()
+                try { onTrackStarted?.invoke(t) } catch (e: Exception) { }
+            } catch (e: Exception) {
+                error = "This song could not play. Please try another song."
+            }
         }
     }
     fun toggle() { controller?.let { if (it.isPlaying) it.pause() else it.play() } }
@@ -133,11 +181,14 @@ class PlayerState(val ctx: Context) {
         if (!Cloud.canDownload) return
         scope.launch {
             val url = withContext(Dispatchers.IO) { try { Api.saavn.stream(t.id).url } catch (e: Exception) { null } } ?: return@launch
-            val req = DownloadManager.Request(Uri.parse(url))
-                .setTitle(t.title).setDescription(t.artist)
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationInExternalPublicDir(Environment.DIRECTORY_MUSIC, "VIBEIFY/${t.title.replace(Regex("[^A-Za-z0-9 _-]"),"")}.m4a")
-            (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+            try {
+                val safeName = t.title.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().ifBlank { "song" }
+                val req = DownloadManager.Request(Uri.parse(url))
+                    .setTitle(t.title).setDescription(t.artist)
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    .setDestinationInExternalPublicDir(Environment.DIRECTORY_MUSIC, "VIBEIFY/$safeName.m4a")
+                (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+            } catch (e: Exception) { error = "Download could not start." }
         }
     }
     fun prev() { if (position > 3000) controller?.seekTo(0) else if (index > 0) { index--; startCurrent() } }
@@ -207,7 +258,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             val v = withContext(Dispatchers.IO) { Api.version.get() }
             val prefs = ctx.getSharedPreferences("vibeify", 0)
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            if (v.versionCode > 9 && prefs.getString("updatePopupDate", "") != today) {
+            if (v.versionCode > 10 && prefs.getString("updatePopupDate", "") != today) {
                 prefs.edit().putString("updatePopupDate", today).apply(); update = v
             }
         } catch (e: Exception) { }
@@ -349,7 +400,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 
 @Composable fun TrackRow(tracks: List<Track>, player: PlayerState) {
     LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        itemsIndexed(tracks, key = { _, t -> t.id }) { i, t ->
+        itemsIndexed(tracks, key = { i, t -> t.id + "#" + i }) { i, t ->
             Column(Modifier.width(150.dp).clickable { player.play(tracks, i) }) {
                 AsyncImage(t.art, null, Modifier.size(150.dp).clip(RoundedCornerShape(18.dp)), contentScale = ContentScale.Crop)
                 Spacer(Modifier.height(8.dp))
@@ -362,7 +413,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 
 @Composable fun TrackList(tracks: List<Track>, player: PlayerState) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
-        itemsIndexed(tracks, key = { _, t -> t.id }) { i, t ->
+        itemsIndexed(tracks, key = { i, t -> t.id + "#" + i }) { i, t ->
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
                 .background(if (player.current?.id == t.id) Cobalt.copy(alpha = .35f) else Color.Transparent)
                 .clickable { player.play(tracks, i) }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -507,7 +558,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(t.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
-                Text(t.artist, color = Color(0xFFD6E2FF), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
+                Text(player.error ?: t.artist, color = Color(0xFFD6E2FF), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
             }
             IconButton(onClick = { onLike(t) }) {
                 Icon(if (liked.any { it.id == t.id }) Icons.Default.Favorite else Icons.Default.FavoriteBorder, "Like", tint = Color.White) }
@@ -620,7 +671,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         text={ Column{ listOf(0,5,10,15,30,45,60).forEach{ m -> TextButton(onClick={ player.sleepAt=if(m==0)0 else System.currentTimeMillis()+m*60000L; showSleep=false }){ Text(if(m==0)"Off" else "$m minutes") } } } },
         confirmButton={ TextButton(onClick={showSleep=false}){Text("Close")} })
     if (showQuality) AlertDialog(onDismissRequest={showQuality=false},title={Text("Audio quality")},
-        text={ Column{ listOf("Normal 96 kbps" to "Normal","Medium 160 kbps" to "Medium","High 320 kbps" to "High").forEach{ (label,value) ->
+        text={ Column{ listOf("Normal 96 kbps" to "Normal","Medium 160 kbps" to "Medium","High HD" to "High").forEach{ (label,value) ->
             Row(Modifier.fillMaxWidth().clickable{player.updateQuality(value);showQuality=false}.padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically){
                 RadioButton(player.quality==value,{player.updateQuality(value);showQuality=false}); Text(label) } }
             Text("Best available stream is used when a lower quality is not offered.",fontSize=12.sp) } },
@@ -637,7 +688,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
 @Composable fun LyricsView(track: Track, position: Long, playing: Boolean, modifier: Modifier, onSeek: (Long) -> Unit) {
     var result by remember(track.id) { mutableStateOf<Api.LyricsResult?>(null) }
     var offsetMs by remember(track.id) { mutableLongStateOf(0L) }
-    LaunchedEffect(track.id) { result = withContext(Dispatchers.IO) { Api.lyrics(track) } }
+    LaunchedEffect(track.id) { result = try { withContext(Dispatchers.IO) { Api.lyrics(track) } } catch (e: Exception) { Api.LyricsResult() } }
     val lines = result?.lines ?: emptyList()
     val synced = result?.synced == true
     // Smooth local clock: player position only ticks every 250ms, so

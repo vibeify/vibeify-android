@@ -44,8 +44,16 @@ object Api {
     val ovh: OvhApi = make("https://api.lyrics.ovh/", OvhApi::class.java)
     val version: VersionApi = make("https://vibeify.github.io/", VersionApi::class.java)
 
+    // Gson can inject nulls into non-null Kotlin fields when the API omits a
+    // field; sanitise every track so UI/player code can never NPE on a tap.
+    private fun Track.safe() = copy(id = id.orEmpty(), title = title.orEmpty().ifBlank { "Unknown song" },
+        artist = artist.orEmpty().ifBlank { "Unknown artist" },
+        artworkURL = artworkURL?.takeIf { it.isNotBlank() },
+        albumArtworkURL = albumArtworkURL?.takeIf { it.isNotBlank() })
+
     suspend fun search(q: String): List<Track> { repeat(2) { val r = try {
-        saavn.search(q).tracks.filter { it.id.isNotBlank() }
+        saavn.search(q).tracks.orEmpty().map { it.safe() }.filter { it.id.isNotBlank() }
+            .distinctBy { it.id }
             .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
     } catch (e: Exception) { emptyList() }; if (r.isNotEmpty()) return r }; return emptyList() }
 
@@ -79,7 +87,10 @@ object Api {
     }
 
     /** LRCLIB (synced, exact -> search variants) then lyrics.ovh plain fallback. Free, no keys. */
-    suspend fun lyrics(track: Track): LyricsResult {
+    suspend fun lyrics(track: Track): LyricsResult = try { lyricsInner(track) }
+        catch (e: Exception) { LyricsResult() }
+
+    private suspend fun lyricsInner(track: Track): LyricsResult {
         val artist = track.artist.substringBefore(",").substringBefore("&").trim()
         val rawTitle = track.title.trim()
         val cleanTitle = rawTitle.substringBefore("(").substringBefore("[").substringBefore(" - ")

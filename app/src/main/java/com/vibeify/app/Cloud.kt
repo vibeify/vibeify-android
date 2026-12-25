@@ -145,18 +145,20 @@ object Cloud {
     }
 
     fun syncLibrary(liked: List<Track>, playlists: List<Playlist>, recent: List<Track>) {
+        if (!::db.isInitialized) return
         val u = user ?: return
         val now = System.currentTimeMillis()
-        db.getReference("users/${u.uid}/library").updateChildren(mapOf(
+        try { db.getReference("users/${u.uid}/library").updateChildren(mapOf(
             "liked" to liked.map { trackMap(it) },
             "recent" to recent.map { trackMap(it) },
             "playlists" to playlists.map { p -> mapOf("id" to p.id, "name" to p.name,
                 "description" to p.description, "createdAt" to p.createdAt,
                 "tracks" to p.tracks.map { trackMap(it) }) },
-            "meta" to mapOf("liked" to now, "playlists" to now, "recent" to now)))
+            "meta" to mapOf("liked" to now, "playlists" to now, "recent" to now))) } catch (e: Exception) { }
     }
 
     fun pullLibrary(done: (List<Track>, List<Playlist>, List<Track>) -> Unit) {
+        if (!::db.isInitialized) return
         val u = user ?: return
         db.getReference("users/${u.uid}/library").get().addOnSuccessListener { s ->
             val liked = parseTracks(s.child("liked").value)

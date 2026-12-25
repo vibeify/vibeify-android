@@ -10,6 +10,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
@@ -32,13 +33,18 @@ class PlaybackService : MediaSessionService() {
         val upstream = DefaultHttpDataSource.Factory()
             .setUserAgent("VIBEIFY Android")
             .setAllowCrossProtocolRedirects(true)
-        val cacheDataSourceFactory = CacheDataSource.Factory()
-            .setCache(getCache(this))
-            .setUpstreamDataSourceFactory(upstream)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        val player = ExoPlayer.Builder(this)
+        // If the on-disk cache cannot open (corrupt/locked/full), fall back to
+        // plain streaming instead of crashing the service on song tap.
+        val dataSourceFactory = try {
+            CacheDataSource.Factory()
+                .setCache(getCache(this))
+                .setUpstreamDataSourceFactory(upstream)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        } catch (e: Exception) { upstream }
+        val player = ExoPlayer.Builder(this,
+            DefaultRenderersFactory(this).setEnableDecoderFallback(true))
             .setMediaSourceFactory(
-                DefaultMediaSourceFactory(this).setDataSourceFactory(cacheDataSourceFactory)
+                DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory)
             )
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true).setWakeMode(androidx.media3.common.C.WAKE_MODE_NETWORK).build()
