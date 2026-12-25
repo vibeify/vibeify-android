@@ -24,6 +24,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.geometry.Offset
+
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -478,7 +480,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     LaunchedEffect(Unit) {
         delay(1500)
         try {
-            val v = withContext(Dispatchers.IO) { Api.version.get().safe() }
+            val v = withContext(Dispatchers.IO) { Api.version.get() }
             val prefs = ctx.getSharedPreferences("vibeify", 0)
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
             // The once-a-day date is written only when the popup is
