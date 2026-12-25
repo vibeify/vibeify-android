@@ -8,6 +8,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.TEMP_SECRETS_PAT }}
       - name: Apply v4.4 changes
         run: |
           python3 - <<'PY'
