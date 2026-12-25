@@ -39,6 +39,9 @@ object Cloud {
 
     fun init(ctx: Context) {
         if (started) return; started = true
+        try { initInner(ctx) } catch (e: Exception) { started = false }
+    }
+    private fun initInner(ctx: Context) {
         val options = FirebaseOptions.Builder()
             .setApiKey("AIzaSyAMMjgDRFFz3v2kPNR_5jX8ccpSYYWKPAE")
             .setApplicationId("1:133971192757:web:872f1ad19c37984f7107fc")
@@ -63,30 +66,35 @@ object Cloud {
     }
 
     private fun writeProfile(u: FirebaseUser) {
+        if (!::db.isInitialized) return
         db.getReference("users/${u.uid}/profile").updateChildren(mapOf(
             "name" to (u.displayName ?: ""), "email" to (u.email ?: ""),
             "photo" to (u.photoUrl?.toString() ?: ""), "lastLoginAt" to System.currentTimeMillis(),
             "platform" to "android"))
     }
 
-    fun signInEmail(email: String, pass: String, done: (String?) -> Unit) =
+    fun signInEmail(email: String, pass: String, done: (String?) -> Unit) {
+        if (!::auth.isInitialized) { done("Sign in is not ready yet. Please reopen the app."); return }
         auth.signInWithEmailAndPassword(email.trim(), pass)
-            .addOnSuccessListener { done(null) }.addOnFailureListener { done(it.message ?: "Sign in failed.") }
-    fun signUpEmail(email: String, pass: String, done: (String?) -> Unit) =
+            .addOnSuccessListener { done(null) }.addOnFailureListener { done(it.message ?: "Sign in failed.") } }
+    fun signUpEmail(email: String, pass: String, done: (String?) -> Unit) {
+        if (!::auth.isInitialized) { done("Sign up is not ready yet. Please reopen the app."); return }
         auth.createUserWithEmailAndPassword(email.trim(), pass)
             .addOnSuccessListener { it.user?.sendEmailVerification(); done(null) }
-            .addOnFailureListener { done(it.message ?: "Sign up failed.") }
-    fun reset(email: String, done: (String?) -> Unit) =
+            .addOnFailureListener { done(it.message ?: "Sign up failed.") } }
+    fun reset(email: String, done: (String?) -> Unit) {
+        if (!::auth.isInitialized) { done("Password reset is not ready yet. Please reopen the app."); return }
         auth.sendPasswordResetEmail(email.trim())
-            .addOnSuccessListener { done(null) }.addOnFailureListener { done(it.message ?: "Reset failed.") }
-    // Web OAuth client ID from Firebase Console > Project settings > Your apps
-    // (register Android app com.vibeify.app with the signing SHA-1 first; the
-    // console then shows the Web client ID). Paste it here to enable native
-    // Credential Manager Google sign-in. Until then the Firebase web-provider
-    // flow below is used as fallback.
+            .addOnSuccessListener { done(null) }.addOnFailureListener { done(it.message ?: "Reset failed.") } }
+    // Web OAuth client ID (already set; matches the Firebase project sender).
+    // Native Credential Manager Google sign-in also requires the Android app
+    // com.vibeify.app registered in Firebase with the release signing SHA-1;
+    // without that SHA-1 Google sign-in fails on device even with this ID.
+    // The Firebase web-provider flow below is the fallback.
     private const val WEB_CLIENT_ID = "133971192757-kr5ag855qp6k880d2m9gg05na4fgioi8.apps.googleusercontent.com"
 
     fun signInGoogle(activity: Activity, done: (String?) -> Unit) {
+        if (!::auth.isInitialized) { done("Google sign in is not ready yet. Please reopen the app."); return }
         if (WEB_CLIENT_ID.isBlank()) { signInGoogleWeb(activity, done); return }
         CoroutineScope(Dispatchers.Main).launch {
             try {
@@ -127,7 +135,7 @@ object Cloud {
             .addOnSuccessListener { done(null) }
             .addOnFailureListener { done(friendly(it)) }
     }
-    fun signOut() = auth.signOut()
+    fun signOut() { if (::auth.isInitialized) auth.signOut() }
 
     private fun trackMap(t: Track) = mapOf("id" to t.id, "title" to t.title, "artist" to t.artist,
         "duration" to t.duration, "artwork" to t.art, "albumArtwork" to (t.albumArtworkURL ?: ""))

@@ -24,7 +24,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
-
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -181,7 +180,9 @@ class PlayerState(val ctx: Context) {
     fun download(t: Track) {
         if (!Cloud.canDownload) return
         scope.launch {
-            val url = withContext(Dispatchers.IO) { try { Api.saavn.stream(t.id).url } catch (e: Exception) { null } } ?: return@launch
+            val url = withContext(Dispatchers.IO) { try { Api.saavn.stream(t.id).url } catch (e: Exception) { null } }
+            if (url.isNullOrBlank() || !(url.startsWith("http://") || url.startsWith("https://"))) {
+                error = "Download could not start."; return@launch }
             try {
                 val safeName = t.title.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().ifBlank { "song" }
                 val req = DownloadManager.Request(Uri.parse(url))
@@ -259,7 +260,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             val v = withContext(Dispatchers.IO) { Api.version.get() }
             val prefs = ctx.getSharedPreferences("vibeify", 0)
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            if (v.versionCode > 10 && prefs.getString("updatePopupDate", "") != today) {
+            if (v.versionCode > 11 && prefs.getString("updatePopupDate", "") != today) {
                 prefs.edit().putString("updatePopupDate", today).apply(); update = v
             }
         } catch (e: Exception) { }
@@ -304,7 +305,11 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 title = { Text("New version available • v${v.versionName}") },
                 text = { Text(v.changelog) },
                 confirmButton = { TextButton(onClick = {
-                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(v.apkUrl))); update = null }) { Text("Update") } },
+                    // Never crash on a blank/malformed update URL or missing browser.
+                    try { if (v.apkUrl.startsWith("https://"))
+                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(v.apkUrl))) }
+                    catch (e: Exception) { }
+                    update = null }) { Text("Update") } },
                 dismissButton = { TextButton(onClick = { update = null }) { Text("Skip") } })
         }
     }
@@ -436,12 +441,14 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     var results by remember { mutableStateOf<List<Track>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     val ctx = LocalContext.current
-    var history by remember { mutableStateOf(ctx.getSharedPreferences("vibeify",0).getString("searchHistory","")!!.split("\n").filter { it.isNotBlank() }) }
+    var history by remember { mutableStateOf(ctx.getSharedPreferences("vibeify",0).(getString("searchHistory","") ?: "").split("\n").filter { it.isNotBlank() }) }
     val scope = rememberCoroutineScope()
-    fun go(query: String) { if (query.isBlank()) return; searching = true
+    var searchGen by remember { mutableIntStateOf(0) }
+    fun go(query: String) { if (query.isBlank()) return; searching = true; val gen = ++searchGen
         history = (listOf(query.trim()) + history.filter { !it.equals(query.trim(),true) }).take(10)
         ctx.getSharedPreferences("vibeify",0).edit().putString("searchHistory",history.joinToString("\n")).apply()
-        scope.launch { results = withContext(Dispatchers.IO) { Api.search(query) }; searching = false } }
+        scope.launch { val r = withContext(Dispatchers.IO) { Api.search(query) }
+            if (gen == searchGen) { results = r; searching = false } } }
     Column(Modifier.fillMaxSize()) {
         Header(); SectionTitle("Search")
         OutlinedTextField(q, { q = it }, Modifier.fillMaxWidth().padding(horizontal = 20.dp),
@@ -502,7 +509,8 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         val u = Cloud.user
         Box(Modifier.padding(horizontal=20.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Card).padding(18.dp)) {
             Row(verticalAlignment=Alignment.CenterVertically) {
-                if (!u?.photoUrl?.toString().isNullOrBlank()) AsyncImage(u!!.photoUrl.toString(),null,Modifier.size(52.dp).clip(CircleShape),contentScale=ContentScale.Crop)
+                val photo = u?.photoUrl?.toString()
+                if (!photo.isNullOrBlank()) AsyncImage(photo,null,Modifier.size(52.dp).clip(CircleShape),contentScale=ContentScale.Crop)
                 else Box(Modifier.size(52.dp).clip(CircleShape).background(Cobalt),contentAlignment=Alignment.Center){ Icon(Icons.Default.Person,null,tint=Color.White) }
                 Spacer(Modifier.width(14.dp)); Column(Modifier.weight(1f)) {
                     Text(u?.displayName?.ifBlank{null} ?: u?.email ?: "Guest listener",color=Color.White,fontWeight=FontWeight.Black,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
@@ -554,6 +562,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 if (drag < -90) player.next() else if (drag > 90) player.prev(); drag = 0f
             }) { _, amount -> drag += amount } }
         .clickable { onOpen() }.padding(10.dp)) {
+        Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             AsyncImage(t.art, null, Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
             Spacer(Modifier.width(12.dp))
@@ -572,6 +581,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         Spacer(Modifier.height(8.dp))
         LinearProgressIndicator(progress={ if(dur>0) (player.position.toFloat()/dur).coerceIn(0f,1f) else 0f },
             modifier=Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),color=Color.White,trackColor=Color.White.copy(.25f))
+        }
     }
 }
 
@@ -624,8 +634,10 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 Spacer(Modifier.weight(1f))
             }
             val dur = if (player.duration > 0) player.duration else t.duration * 1000L
-            Slider(value = if (dur > 0) (player.position.toFloat() / dur).coerceIn(0f, 1f) else 0f,
-                onValueChange = { player.seek((it * dur).toLong()) },
+            var scrub by remember(t.id) { mutableStateOf<Float?>(null) }
+            Slider(value = scrub ?: (if (dur > 0) (player.position.toFloat() / dur).coerceIn(0f, 1f) else 0f),
+                onValueChange = { scrub = it },
+                onValueChangeFinished = { scrub?.let { player.seek((it * dur).toLong()) }; scrub = null },
                 colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = Color.White.copy(.3f)))
             Row(Modifier.fillMaxWidth()) {
                 Text(fmt(player.position), color = Muted, fontSize = 12.sp); Spacer(Modifier.weight(1f))
@@ -714,17 +726,24 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     LaunchedEffect(active, lines.size) {
         if (active >= 0 && System.currentTimeMillis() - userScrollAt > 4000) {
             // Keep the active (flashing) line locked to the middle: offset by
-            // half the viewport minus half the line's measured height. The old
-            // fixed +70px pushed wrapped lines below centre as they grew.
-            val info = listState.layoutInfo
-            val viewport = info.viewportSize.height
-            val itemH = info.visibleItemsInfo.firstOrNull { it.index == active }?.size ?: 120
-            val target = -(viewport / 2 - itemH / 2)
-            // Snap if far (seek / new song), smooth-scroll if close.
-            val cur = info.visibleItemsInfo.firstOrNull { it.index == active }?.offset
-            if (cur == null || kotlin.math.abs(cur - (viewport / 2 - itemH / 2)) > viewport)
-                listState.scrollToItem(active, target)
-            else listState.animateScrollToItem(active, target)
+            // half the viewport minus half the line's measured height.
+            // Two passes: when the line is not yet visible its height is only
+            // a guess, which left wrapped lines sitting below centre. After
+            // the first scroll the real height is measured and corrected.
+            repeat(2) {
+                val info = listState.layoutInfo
+                val viewport = info.viewportSize.height
+                if (viewport <= 0) { delay(50); return@repeat }
+                val item = info.visibleItemsInfo.firstOrNull { it.index == active }
+                val itemH = item?.size ?: 120
+                val desiredTop = viewport / 2 - itemH / 2
+                val cur = item?.offset
+                if (cur != null && kotlin.math.abs(cur - desiredTop) <= 2) return@LaunchedEffect
+                // Snap if far (seek / new song), smooth-scroll if close.
+                if (cur == null || kotlin.math.abs(cur - desiredTop) > viewport)
+                    listState.scrollToItem(active, -desiredTop)
+                else listState.animateScrollToItem(active, -desiredTop)
+            }
         }
     }
     Box(modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))) {
@@ -802,7 +821,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             }
             val glow = isActive && progress >= start && progress < end
             withStyle(SpanStyle(color = color,
-                shadow = if (glow) Shadow(Accent.copy(alpha = .9f), androidx.compose.ui.geometry.Offset(0f, 0f), 28f) else null)) {
+                shadow = if (glow) Shadow(Accent.copy(alpha = .9f), Offset(0f, 0f), 28f) else null)) {
                 append(word)
             }
             if (wi < words.lastIndex) append(" ")
@@ -856,7 +875,10 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 Text(if (signUp) "Create account" else "Log in", fontWeight = FontWeight.Bold) }
             OutlinedButton(enabled = !busy, modifier = Modifier.fillMaxWidth().height(50.dp),
                 onClick = { busy = true; error = null
-                Cloud.signInGoogle(ctx as Activity, ::done) }) {
+                val act = generateSequence(ctx) { (it as? android.content.ContextWrapper)?.baseContext }
+                    .filterIsInstance<Activity>().firstOrNull()
+                if (act != null) Cloud.signInGoogle(act, ::done)
+                else done("Google sign in could not start. Please reopen the app.") }) {
                 Text("G  ", fontWeight = FontWeight.Black, color = Cobalt, fontSize = 18.sp)
                 Text("Continue with Google", fontWeight = FontWeight.Bold) }
             Row {
