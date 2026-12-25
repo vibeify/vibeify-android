@@ -68,18 +68,63 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.*
 
-val Cobalt = Color(0xFF3454A1); val Bg = Color(0xFF171817); val Card = Color(0xFF222422)
+val Cobalt = Color(0xFF3454A1)
+// Theme palette as snapshot state: Dark is the premium default
+// (cobalt #3454A1 on #171817). Light/System swap only these surface
+// colours plus the Material scheme (dialogs, chips, fields); the
+// full player and lyrics stay dark over the artwork, like Apple
+// Music, so their white text is never washed out in light mode.
+var Bg by mutableStateOf(Color(0xFF171817))
+var Card by mutableStateOf(Color(0xFF222422))
 /** Cleartext traffic is disabled; upgrade http stream/download URLs. */
 fun httpsUrl(u: String): String =
     if (u.startsWith("http://")) "https://" + u.removePrefix("http://") else u
-val Muted = Color(0xFFB8BDB8); val Accent = Color(0xFF7FA6FF)
+var Muted by mutableStateOf(Color(0xFFB8BDB8))
+var Accent by mutableStateOf(Color(0xFF7FA6FF))
+/** Primary text on Bg/Card surfaces (white in dark, near-black in light). */
+var Ink by mutableStateOf(Color.White)
+fun applyPalette(light: Boolean) {
+    if (light) { Bg = Color(0xFFF4F5F2); Card = Color(0xFFFFFFFF)
+        Muted = Color(0xFF5A605A); Accent = Cobalt; Ink = Color(0xFF171817) }
+    else { Bg = Color(0xFF171817); Card = Color(0xFF222422)
+        Muted = Color(0xFFB8BDB8); Accent = Color(0xFF7FA6FF); Ink = Color.White }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // First open: English rationale dialog, then notification + storage/media
         // permission request (see Permissions.kt). Later opens go straight in.
-        setContent { MaterialTheme(colorScheme = darkColorScheme(primary = Cobalt, background = Bg, surface = Card)) { PermissionGate { App() } } }
+        // Palette is set before the first composition so a saved Light/
+        // System choice never flashes dark, and no state is written
+        // during composition.
+        val savedMode = getSharedPreferences("vibeify", 0)
+            .getString("themeMode", "Dark") ?: "Dark"
+        val night = (resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        applyPalette(savedMode == "Light" || (savedMode == "System" && !night))
+        setContent {
+            val actCtx = LocalContext.current
+            var themeMode by remember { mutableStateOf(
+                actCtx.getSharedPreferences("vibeify", 0)
+                    .getString("themeMode", "Dark") ?: "Dark") }
+            val systemDark = isSystemInDarkTheme()
+            val light = themeMode == "Light" ||
+                (themeMode == "System" && !systemDark)
+            LaunchedEffect(light) { applyPalette(light) }
+            MaterialTheme(colorScheme = if (light)
+                lightColorScheme(primary = Cobalt,
+                    background = Color(0xFFF4F5F2), surface = Color(0xFFFFFFFF),
+                    onBackground = Color(0xFF171817), onSurface = Color(0xFF171817))
+                else darkColorScheme(primary = Cobalt,
+                    background = Color(0xFF171817), surface = Color(0xFF222422))) {
+                PermissionGate { App(themeMode) { mode ->
+                    themeMode = mode
+                    actCtx.getSharedPreferences("vibeify", 0).edit()
+                        .putString("themeMode", mode).apply() } }
+            }
+        }
     }
 }
 
@@ -509,6 +554,24 @@ class PlayerState(context: Context) {
         shuffleNext = if (shuffle) pickShuffleNext() else null
         persistQueue(); clearWindow(); preloadWindow(generation)
     }
+    /** Song radio: similar songs by the same artist, shuffled, starting
+     *  with the current song. Uses the same search API; on failure the
+     *  queue is left untouched and an honest error is shown. */
+    fun startRadio() {
+        val seed = current ?: return
+        val artist = seed.artist.substringBefore(",").substringBefore("&").trim()
+        if (artist.isBlank()) return
+        loading = true
+        scope.launch {
+            val found = withContext(Dispatchers.IO) {
+                try { Api.search(artist) } catch (e: Exception) { emptyList() } }
+            val fresh = found.filter { it.id != seed.id }.distinctBy { it.id }
+                .shuffled().take(24)
+            if (fresh.isEmpty()) { loading = false
+                error = "Song radio could not load. Please try again."; return@launch }
+            play(listOf(seed) + fresh, 0)
+        }
+    }
     fun updateAutoplaySimilar(v: Boolean) { autoplaySimilar = v
         ctx.getSharedPreferences("vibeify",0).edit().putBoolean("autoplaySimilar",v).apply() }
     fun updateDataSaver(v: Boolean) { dataSaver = v
@@ -578,6 +641,122 @@ fun savePlaylists(ctx: Context, scope: String, list: List<Playlist>) {
         arr.put(JSONObject().put("id",p.id).put("name",p.name).put("description",p.description).put("createdAt",p.createdAt).put("tracks",ta)) }
     ctx.getSharedPreferences("vibeify",0).edit().putString("playlists:$scope",arr.toString()).apply()
 }
+// Albums: the API is search/stream only and has no album field, so an
+// album is derived from search metadata exactly like the website
+// (deriveAlbums/albumTitleOf in vibeify-music/src/utils/format.ts):
+// the "(From \"Album\")" suffix names the album, otherwise the cleaned
+// song title is its own album. Saved albums live on this device, per
+// account scope, like followed artists; they are not cloud synced.
+data class Album(val key: String, val title: String, val artist: String,
+    val artwork: String, val tracks: List<Track>)
+fun cleanTrackTitle(t: String): String = t
+    .replace(Regex("""(?i)\s*\(From\s+"[^"]+"\)\s*"""), "")
+    .replace(Regex("""(?i)\s*\(From\s+[^)]+\)\s*"""), "").trim()
+fun albumTitleOf(t: Track): String {
+    val m = Regex("""(?i)\(From\s+"([^"]+)"\)""").find(t.title)
+        ?: Regex("""(?i)\(From\s+([^)]+)\)""").find(t.title)
+    return m?.groupValues?.get(1)?.trim()?.ifBlank { null }
+        ?: cleanTrackTitle(t.title).ifBlank { t.title }
+}
+fun primaryArtistOf(artist: String): String =
+    artist.substringBefore(",").substringBefore("&").trim()
+        .ifBlank { "Unknown artist" }
+fun deriveAlbums(tracks: List<Track>): List<Album> {
+    val map = linkedMapOf<String, Album>()
+    for (t in tracks) {
+        val title = albumTitleOf(t); val key = title.lowercase()
+        val existing = map[key]
+        if (existing == null) map[key] =
+            Album(key, title, primaryArtistOf(t.artist), t.art, listOf(t))
+        else if (existing.tracks.none { it.id == t.id })
+            map[key] = existing.copy(tracks = existing.tracks + t)
+    }
+    return map.values.toList()
+}
+private fun trackToJson(t: Track) = JSONObject().put("id", t.id)
+    .put("title", t.title).put("artist", t.artist)
+    .put("duration", t.duration).put("art", t.art)
+private fun trackFromJson(o: JSONObject) = Track(o.optString("id"),
+    o.optString("title"), o.optString("artist"), o.optInt("duration"),
+    o.optString("art"))
+fun loadSavedAlbums(ctx: Context, scope: String): List<Album> = try {
+    val arr = JSONArray(ctx.getSharedPreferences("vibeify", 0)
+        .getString("savedAlbums:$scope", "[]"))
+    (0 until arr.length()).map { val o = arr.getJSONObject(it)
+        val ta = o.optJSONArray("tracks") ?: JSONArray()
+        Album(o.optString("key"), o.optString("title"),
+            o.optString("artist"), o.optString("art"),
+            (0 until ta.length()).map { i -> trackFromJson(ta.getJSONObject(i)) }
+                .filter { it.id.isNotBlank() }.take(100)) }
+        .filter { it.key.isNotBlank() && it.title.isNotBlank() &&
+            it.tracks.isNotEmpty() }
+        .distinctBy { it.key }.take(100)
+} catch (e: Exception) { emptyList() }
+fun saveSavedAlbums(ctx: Context, scope: String, list: List<Album>) {
+    val arr = JSONArray()
+    list.take(100).forEach { a -> val ta = JSONArray()
+        a.tracks.take(100).forEach { ta.put(trackToJson(it)) }
+        arr.put(JSONObject().put("key", a.key).put("title", a.title)
+            .put("artist", a.artist).put("art", a.artwork).put("tracks", ta)) }
+    ctx.getSharedPreferences("vibeify", 0).edit()
+        .putString("savedAlbums:$scope", arr.toString()).apply()
+}
+@Composable fun AlbumRow(album: Album, saved: Boolean,
+    onOpen: () -> Unit, onToggleSave: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable { onOpen() }.padding(20.dp, 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Artwork(album.artwork, Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)))
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(album.title, color = Ink, fontWeight = FontWeight.Bold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${album.artist} • " +
+                if (album.tracks.size == 1) "1 song" else "${album.tracks.size} songs",
+                color = Muted, fontSize = 12.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis)
+        }
+        IconButton(onClick = onToggleSave) {
+            Icon(if (saved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                if (saved) "Remove saved album" else "Save album",
+                tint = if (saved) Accent else Muted) }
+    }
+}
+@Composable fun AlbumDialog(player: PlayerState, album: Album, saved: Boolean,
+    onToggleSave: () -> Unit, onClose: () -> Unit) {
+    AlertDialog(onDismissRequest = onClose, title = { Text(album.title) },
+        text = { Column {
+            Text("${album.artist} • " +
+                if (album.tracks.size == 1) "1 song" else "${album.tracks.size} songs",
+                color = Muted, fontSize = 13.sp)
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(onClick = onToggleSave, modifier = Modifier.fillMaxWidth()) {
+                Icon(if (saved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                    null, Modifier.size(18.dp))
+                Text(if (saved) "  Saved album" else "  Save album") }
+            Spacer(Modifier.height(8.dp))
+            LazyColumn(Modifier.heightIn(max = 340.dp)) {
+                itemsIndexed(album.tracks, key = { i, tr -> tr.id + "#" + i }) { i, tr ->
+                    Row(Modifier.fillMaxWidth()
+                        .clickable { player.play(album.tracks, i); onClose() }
+                        .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Artwork(tr.art, Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)))
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(tr.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(tr.artist, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, fontSize = 12.sp) }
+                        Text(fmt(tr.duration * 1000L), color = Muted, fontSize = 12.sp)
+                    }
+                }
+            }
+        } },
+        confirmButton = { TextButton(onClick = {
+            if (album.tracks.isNotEmpty()) player.play(album.tracks, 0); onClose() }) {
+            Text("Play") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("Close") } })
+}
+
 /** One-time move of the old unscoped library into the scope of whoever is
  *  signed in at upgrade time (guest when signed out), then delete the
  *  unscoped copy so it can never leak into a later account. */
@@ -635,7 +814,8 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     return online
 }
 
-@Composable fun App() {
+@Composable fun App(themeMode: String = "Dark",
+    onThemeMode: (String) -> Unit = {}) {
     val ctx = LocalContext.current
     // Cloud starts before the library loads so the first screen already
     // shows the right account's scope (or guest), never a mixed copy.
@@ -647,6 +827,8 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     var playlists by remember { mutableStateOf(loadPlaylists(ctx, initialUid ?: "guest")) }
     var showAuth by remember { mutableStateOf(false) }
     var liked by remember { mutableStateOf(loadLiked(ctx, initialUid ?: "guest")) }
+    var savedAlbums by remember { mutableStateOf(
+        loadSavedAlbums(ctx, initialUid ?: "guest")) }
     val likedState = rememberUpdatedState(liked); val playlistsState = rememberUpdatedState(playlists)
     val recentState = rememberUpdatedState(recent); val scopeState = rememberUpdatedState(libraryScope)
     fun scopeUid(scope: String = libraryScope): String? = scope.takeIf { it != "guest" }
@@ -668,6 +850,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             libraryScope = scope
             liked = loadLiked(ctx, scope); playlists = loadPlaylists(ctx, scope)
             recent = loadTracks(ctx, "recent", scope)
+            savedAlbums = loadSavedAlbums(ctx, scope)
         }
         if (uid != null) Cloud.pullLibrary(uid) { cl, cp, cr ->
             if (Cloud.user?.uid != uid) return@pullLibrary
@@ -688,6 +871,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         libraryScope = "guest"
         liked = loadLiked(ctx, "guest"); playlists = loadPlaylists(ctx, "guest")
         recent = loadTracks(ctx, "recent", "guest")
+        savedAlbums = loadSavedAlbums(ctx, "guest")
         Cloud.signOut()
     }
     var tab by remember { mutableIntStateOf(0) }
@@ -716,6 +900,12 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             else (listOf(t) + liked).take(1000)
         saveLiked(ctx, libraryScope, liked)
         Cloud.syncLibrary(ctx, scopeUid(), liked, playlists, recent, setOf("liked"))
+    }
+    fun toggleSaveAlbum(a: Album) {
+        savedAlbums = if (savedAlbums.any { it.key == a.key })
+            savedAlbums.filter { it.key != a.key }
+            else (listOf(a) + savedAlbums).take(100)
+        saveSavedAlbums(ctx, libraryScope, savedAlbums)
     }
     fun updatePlaylists(it: List<Playlist>) {
         playlists = it; savePlaylists(ctx, libraryScope, it)
@@ -749,12 +939,15 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 else AnimatedContent(tab, transitionSpec = { fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it/8 } togetherWith fadeOut(tween(160)) }, label = "tab") { t ->
                     when (t) {
                         0 -> HomeScreen(player, recent, liked, playlists)
-                        1 -> SearchScreen(player, libraryScope, playlists)
+                        1 -> SearchScreen(player, libraryScope, playlists,
+                            savedAlbums) { toggleSaveAlbum(it) }
                         2 -> DiscoverScreen(player)
                         else -> LibraryScreen(player, liked, recent, playlists,
                             onPlaylists = { updatePlaylists(it) },
                             onAuth = { showAuth = true }, onSignOut = { signOut() },
-                            scope = libraryScope,
+                            scope = libraryScope, savedAlbums = savedAlbums,
+                            onToggleAlbum = { toggleSaveAlbum(it) },
+                            themeMode = themeMode, onThemeMode = onThemeMode,
                             onClearRecent = { recent = emptyList()
                                 saveTracks(ctx, "recent", libraryScope, emptyList())
                                 Cloud.syncLibrary(ctx, scopeUid(), liked, playlists,
@@ -772,13 +965,13 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             Cloud.syncError?.let { msg ->
                 Row(Modifier.fillMaxWidth().padding(12.dp, 6.dp).clip(RoundedCornerShape(16.dp))
                     .background(Card).padding(14.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(msg, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Text(msg, color = Ink, fontSize = 13.sp, modifier = Modifier.weight(1f))
                     IconButton(onClick = { Cloud.clearSyncError() }) {
                         Icon(Icons.Default.Close, "Dismiss", tint = Muted) }
                 }
             }
             if (player.current != null) MiniPlayer(player, liked, { toggleLike(it) }) { showPlayer = true }
-            NavigationBar(containerColor = Color(0xFF1D1F1D)) {
+            NavigationBar(containerColor = Card) {
                 listOf("Home" to Icons.Default.Home, "Search" to Icons.Default.Search,
                     "Discover" to Icons.Default.Explore, "Library" to Icons.Default.LibraryMusic)
                     .forEachIndexed { i, (label, icon) ->
@@ -814,7 +1007,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
         Image(painterResource(R.drawable.logo), "VIBEIFY logo",
             Modifier.size(42.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
         Spacer(Modifier.width(12.dp))
-        Column { Text("VIBEIFY", color = Color.White, fontWeight = FontWeight.Black, fontSize = 20.sp)
+        Column { Text("VIBEIFY", color = Ink, fontWeight = FontWeight.Black, fontSize = 20.sp)
             Text("FEEL THE MUSIC", color = Accent, fontSize = 10.sp, fontWeight = FontWeight.Bold) }
     }
 }
@@ -956,7 +1149,7 @@ object HomeCache {
             repeat(3) { Box(Modifier.fillMaxWidth().height(72.dp).clip(RoundedCornerShape(18.dp)).background(Card.copy(alpha=alpha))); Spacer(Modifier.height(12.dp)) }
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) } } }
         if (!loading && sections.isEmpty()) item { Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("Songs could not load.", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text("Songs could not load.", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text("Check your internet connection and try again.", color = Muted)
             Spacer(Modifier.height(14.dp))
             Button(onClick = { retry++ }, colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) { Text("Try again") } } }
@@ -974,7 +1167,7 @@ object HomeCache {
                                     verticalAlignment = Alignment.CenterVertically) {
                                     Artwork(t.art, Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)))
                                     Spacer(Modifier.width(8.dp))
-                                    Text(t.title, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                    Text(t.title, color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                             if (row.size == 1) Spacer(Modifier.weight(1f))
@@ -998,7 +1191,7 @@ object HomeCache {
                         Artwork(pl.tracks.first().art,
                             Modifier.size(150.dp).clip(RoundedCornerShape(18.dp)))
                         Spacer(Modifier.height(8.dp))
-                        Text(pl.name, color = Color.White, maxLines = 1,
+                        Text(pl.name, color = Ink, maxLines = 1,
                             overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                         Text("${pl.tracks.size} songs", color = Muted, fontSize = 12.sp)
                     }
@@ -1017,7 +1210,7 @@ object HomeCache {
                         Artwork(tracks.first().art,
                             Modifier.size(84.dp).clip(CircleShape))
                         Spacer(Modifier.height(6.dp))
-                        Text(artist, color = Color.White, maxLines = 1,
+                        Text(artist, color = Ink, maxLines = 1,
                             overflow = TextOverflow.Ellipsis, fontSize = 12.sp,
                             fontWeight = FontWeight.Bold)
                     }
@@ -1052,7 +1245,7 @@ object HomeCache {
 }
 
 @Composable fun SectionTitle(t: String) =
-    Text(t, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Black, modifier = Modifier.padding(20.dp, 18.dp, 20.dp, 10.dp))
+    Text(t, color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Black, modifier = Modifier.padding(20.dp, 18.dp, 20.dp, 10.dp))
 
 @Composable fun TrackRow(tracks: List<Track>, player: PlayerState) {
     LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -1063,7 +1256,7 @@ object HomeCache {
                 .clickable { player.play(tracks, i) }) {
                 Artwork(t.art, Modifier.size(150.dp).clip(RoundedCornerShape(18.dp)))
                 Spacer(Modifier.height(8.dp))
-                Text(t.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(t.title, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 Text(t.artist, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
             }
         }
@@ -1081,7 +1274,7 @@ object HomeCache {
         Artwork(t.art, Modifier.size(56.dp).clip(RoundedCornerShape(12.dp)))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(t.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
+            Text(t.title, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
             Text(t.artist, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
         }
         if (player.current?.id == t.id && player.playing) Icon(Icons.Default.GraphicEq, "Now playing", tint = Accent)
@@ -1112,7 +1305,9 @@ object HomeCache {
 }
 
 @Composable fun SearchScreen(player: PlayerState, scope: String = "guest",
-    playlists: List<Playlist> = emptyList()) {
+    playlists: List<Playlist> = emptyList(),
+    savedAlbums: List<Album> = emptyList(),
+    onToggleAlbum: (Album) -> Unit = {}) {
     var q by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Track>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
@@ -1123,6 +1318,7 @@ object HomeCache {
     var searchJob by remember { mutableStateOf<Job?>(null) }
     var searchedFor by remember { mutableStateOf<String?>(null) }
     var filter by remember { mutableStateOf("All") }
+    var selectedAlbum by remember { mutableStateOf<Album?>(null) }
     var apiDown by remember { mutableStateOf(false) }
     // One cancellable job per query: typing a new query cancels the
     // in-flight request instead of letting stale results land later.
@@ -1166,15 +1362,15 @@ object HomeCache {
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { go(q) }),
             singleLine = true, shape = RoundedCornerShape(28.dp),
-            colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White,
-                focusedBorderColor = Accent, unfocusedBorderColor = Color(0xFF3A3D3A)))
+            colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Ink, unfocusedTextColor = Ink,
+                focusedBorderColor = Accent, unfocusedBorderColor = Muted.copy(alpha = .5f)))
         Row(Modifier.padding(20.dp, 12.dp).horizontalScroll(rememberScrollState())) {
             listOf("Arijit Singh", "Punjabi", "Romantic", "English Hits", "Old Gold", "Workout").forEach { chip ->
                 AssistChip(onClick = { q = chip; go(chip) }, label = { Text(chip) }, modifier = Modifier.padding(end = 8.dp))
             }
         }
         Row(Modifier.padding(horizontal = 20.dp).horizontalScroll(rememberScrollState())) {
-            listOf("All", "Songs", "Artists", "Playlists").forEach { f ->
+            listOf("All", "Songs", "Artists", "Albums", "Playlists").forEach { f ->
                 FilterChip(selected = filter == f, onClick = { filter = f },
                     label = { Text(f) }, modifier = Modifier.padding(end = 8.dp))
             }
@@ -1216,11 +1412,26 @@ object HomeCache {
                                     .background(Cobalt.copy(.45f)), contentAlignment = Alignment.Center) {
                                     Icon(Icons.Default.QueueMusic, null, tint = Color.White) }
                                 Spacer(Modifier.width(12.dp))
-                                Column { Text(pl.name, color = Color.White, fontWeight = FontWeight.Bold,
+                                Column { Text(pl.name, color = Ink, fontWeight = FontWeight.Bold,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text("${pl.tracks.size} songs", color = Muted, fontSize = 12.sp) }
                             }
                         }
+                    }
+                }
+                results.isNotEmpty() && filter == "Albums" -> {
+                    // Derived from search metadata (no album API field):
+                    // "(From \"Album\")" names the album, else the song
+                    // title is its own album - same as the website.
+                    val albums = deriveAlbums(results)
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        items(albums, key = { it.key }) { album ->
+                            AlbumRow(album,
+                                savedAlbums.any { it.key == album.key },
+                                onOpen = { selectedAlbum = album },
+                                onToggleSave = { onToggleAlbum(album) })
+                        }
+                        item { Spacer(Modifier.height(24.dp)) }
                     }
                 }
                 results.isNotEmpty() && filter == "Artists" -> {
@@ -1234,7 +1445,7 @@ object HomeCache {
                                 .padding(20.dp, 10.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Artwork(tracks.first().art, Modifier.size(52.dp).clip(CircleShape))
                                 Spacer(Modifier.width(12.dp))
-                                Column { Text(artist, color = Color.White, fontWeight = FontWeight.Bold,
+                                Column { Text(artist, color = Ink, fontWeight = FontWeight.Bold,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text("${tracks.size} songs", color = Muted, fontSize = 12.sp) }
                             }
@@ -1244,7 +1455,7 @@ object HomeCache {
                 results.isNotEmpty() -> TrackList(results, player)
                 searchedFor != null -> Column(Modifier.fillMaxWidth().padding(32.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("No songs found.", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text("No songs found.", color = Ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                     Text(if (apiDown) "The music service is unreachable right now. Please try again in a little while."
                         else "Try a different spelling, or check your internet connection.", color = Muted)
                     Spacer(Modifier.height(14.dp))
@@ -1252,19 +1463,24 @@ object HomeCache {
                         colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) { Text("Try again") } }
                 history.isNotEmpty() -> LazyColumn(Modifier.fillMaxSize()) {
                     item { Row(Modifier.padding(horizontal=20.dp), verticalAlignment=Alignment.CenterVertically) {
-                        Text("Recent searches", color=Color.White, fontWeight=FontWeight.Bold, modifier=Modifier.weight(1f))
+                        Text("Recent searches", color=Ink, fontWeight=FontWeight.Bold, modifier=Modifier.weight(1f))
                         TextButton(onClick={ history=emptyList(); ctx.getSharedPreferences("vibeify",0).edit().remove(historyKey).apply() }) { Text("Clear") } } }
                     items(history) { h -> Row(Modifier.fillMaxWidth()
                         .semantics(mergeDescendants = true) { role = Role.Button
                             contentDescription = "Search again for $h" }
                         .clickable{ q=h; go(h) }.padding(20.dp,10.dp), verticalAlignment=Alignment.CenterVertically) {
                         Icon(Icons.Default.History,null,tint=Muted); Spacer(Modifier.width(12.dp))
-                        Text(h,color=Color.White,maxLines=1,overflow=TextOverflow.Ellipsis) } }
+                        Text(h,color=Ink,maxLines=1,overflow=TextOverflow.Ellipsis) } }
                     item { Spacer(Modifier.height(24.dp)) }
                 }
                 else -> Text("Search millions of songs.", color = Muted, modifier = Modifier.padding(20.dp))
             }
         }
+    }
+    selectedAlbum?.let { album ->
+        AlbumDialog(player, album, savedAlbums.any { it.key == album.key },
+            onToggleSave = { onToggleAlbum(album) },
+            onClose = { selectedAlbum = null })
     }
 }
 
@@ -1307,7 +1523,11 @@ object HomeCache {
 @Composable fun LibraryScreen(player: PlayerState, liked: List<Track>, recent: List<Track>,
     playlists: List<Playlist>, onPlaylists: (List<Playlist>) -> Unit, onAuth: () -> Unit,
     onSignOut: () -> Unit = {}, scope: String = "guest",
-    onClearRecent: () -> Unit = {}) {
+    onClearRecent: () -> Unit = {},
+    savedAlbums: List<Album> = emptyList(),
+    onToggleAlbum: (Album) -> Unit = {},
+    themeMode: String = "Dark",
+    onThemeMode: (String) -> Unit = {}) {
     var selected by remember { mutableStateOf<Playlist?>(null) }
     var creating by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
@@ -1317,6 +1537,7 @@ object HomeCache {
     var pasteJson by remember { mutableStateOf("") }
     val libCtx = LocalContext.current
     var renaming by remember { mutableStateOf<Playlist?>(null) }
+    var selectedAlbum by remember { mutableStateOf<Album?>(null) }
     var renameText by remember { mutableStateOf("") }
     // Followed artists, stored per account scope on this device.
     var followed by remember(scope) { mutableStateOf(
@@ -1385,7 +1606,7 @@ object HomeCache {
                     if (!photo.isNullOrBlank()) Artwork(photo,Modifier.size(52.dp).clip(CircleShape))
                     else Box(Modifier.size(52.dp).clip(CircleShape).background(Cobalt),contentAlignment=Alignment.Center){ Icon(Icons.Default.Person,null,tint=Color.White) }
                     Spacer(Modifier.width(14.dp)); Column(Modifier.weight(1f)) {
-                        Text(u?.displayName?.ifBlank{null} ?: u?.email ?: "Guest listener",color=Color.White,fontWeight=FontWeight.Black,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Text(u?.displayName?.ifBlank{null} ?: u?.email ?: "Guest listener",color=Ink,fontWeight=FontWeight.Black,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
                         Text(when { Cloud.isAdmin -> "Admin • cloud sync on"; u!=null && Cloud.pullDoneUid==u.uid -> "Cloud sync on"; u!=null -> "Syncing your library..."; else -> "Log in to sync your library" },color=Muted,fontSize=12.sp)
                     }
                     if (u==null) Button(onClick=onAuth,colors=ButtonDefaults.buttonColors(containerColor=Cobalt)){ Text("Log in") }
@@ -1400,7 +1621,7 @@ object HomeCache {
                     Text("${liked.size} songs", color = Color(0xFFD6E2FF)) }
             }
             Row(Modifier.padding(20.dp,16.dp,20.dp,4.dp),verticalAlignment=Alignment.CenterVertically){
-                Text("Your Playlists",color=Color.White,fontSize=20.sp,fontWeight=FontWeight.Black,modifier=Modifier.weight(1f))
+                Text("Your Playlists",color=Ink,fontSize=20.sp,fontWeight=FontWeight.Black,modifier=Modifier.weight(1f))
                 IconButton(onClick={ showParty=true }){ Icon(Icons.Default.Groups,"Listen together",tint=Accent) }
                 IconButton(onClick={ showTransfer=true }){ Icon(Icons.Default.ImportExport,"Import or export playlists",tint=Accent) }
                 IconButton(onClick={ creating=true }){ Icon(Icons.Default.Add,"Create playlist",tint=Accent) }
@@ -1413,13 +1634,56 @@ object HomeCache {
         itemsIndexed(playlists, key = { _, pl -> pl.id }) { pi, pl ->
             Row(Modifier.fillMaxWidth().clickable{ selected=pl }.padding(20.dp,10.dp),verticalAlignment=Alignment.CenterVertically){
                 Box(Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)).background(Cobalt.copy(.45f)),contentAlignment=Alignment.Center){ Icon(Icons.Default.QueueMusic,null,tint=Color.White) }
-                Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)){ Text(pl.name,color=Color.White,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis); Text("${pl.tracks.size} songs",color=Muted,fontSize=12.sp) }
+                Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)){ Text(pl.name,color=Ink,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis); Text("${pl.tracks.size} songs",color=Muted,fontSize=12.sp) }
                 IconButton(onClick={ val l=playlists.toMutableList(); val it2=l.removeAt(pi); l.add(pi-1,it2); onPlaylists(l) },
                     enabled=pi>0, modifier=Modifier.size(36.dp)){ Icon(Icons.Default.KeyboardArrowUp,"Move playlist up",tint=Muted) }
                 IconButton(onClick={ val l=playlists.toMutableList(); val it2=l.removeAt(pi); l.add(pi+1,it2); onPlaylists(l) },
                     enabled=pi<playlists.lastIndex, modifier=Modifier.size(36.dp)){ Icon(Icons.Default.KeyboardArrowDown,"Move playlist down",tint=Muted) }
                 IconButton(onClick={ renaming=pl; renameText=pl.name }, modifier=Modifier.size(36.dp)){ Icon(Icons.Default.Edit,"Rename playlist",tint=Muted) }
                 IconButton(onClick={ onPlaylists(playlists.filter{it.id!=pl.id}) }, modifier=Modifier.size(36.dp)){ Icon(Icons.Default.Delete,"Delete",tint=Muted) }
+            }
+        }
+        item { SectionTitle("Saved Albums") }
+        if (savedAlbums.isEmpty()) item {
+            Text("Save an album from Search (Albums filter) and it will " +
+                "live here on this device.", color = Muted,
+                modifier = Modifier.padding(horizontal = 20.dp)) }
+        else items(savedAlbums, key = { "album#" + it.key }) { album ->
+            AlbumRow(album, saved = true,
+                onOpen = { selectedAlbum = album },
+                onToggleSave = { onToggleAlbum(album) }) }
+        item { SectionTitle("Appearance") }
+        item {
+            Column(Modifier.padding(horizontal = 20.dp)) {
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    listOf("Dark", "Light", "System").forEach { mode ->
+                        FilterChip(selected = themeMode == mode,
+                            onClick = { onThemeMode(mode) },
+                            label = { Text(mode) },
+                            modifier = Modifier.padding(end = 8.dp)) }
+                }
+                Text("Dark is the premium VIBEIFY look. The player and " +
+                    "lyrics stay dark over the artwork in every theme.",
+                    color = Muted, fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 6.dp))
+            }
+        }
+        item { SectionTitle("Your Library at a Glance") }
+        item {
+            val topArtist = (liked + recent)
+                .groupBy { primaryArtistOf(it.artist) }
+                .filterKeys { it != "Unknown artist" }
+                .maxByOrNull { it.value.size }?.key
+            Column(Modifier.padding(horizontal = 20.dp).fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp)).background(Card).padding(18.dp)) {
+                Text("${liked.size} liked songs • ${playlists.size} playlists • " +
+                    "${savedAlbums.size} saved albums", color = Ink,
+                    fontWeight = FontWeight.Bold)
+                Text("${recent.size} recently played" +
+                    if (topArtist != null) " • Top artist: $topArtist" else "",
+                    color = Muted, fontSize = 13.sp)
+                Text("Counted on this device from your library.",
+                    color = Muted, fontSize = 12.sp)
             }
         }
         if (recent.isNotEmpty()) {
@@ -1441,7 +1705,7 @@ object HomeCache {
                         .clickable{ player.play(tracks.distinctBy{it.id},0) })
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f).clickable{ player.play(tracks.distinctBy{it.id},0) }){
-                        Text(artist,color=Color.White,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Text(artist,color=Ink,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
                         Text("${tracks.distinctBy{it.id}.size} songs in your library",color=Muted,fontSize=12.sp) }
                     if (artist in followed)
                         OutlinedButton(onClick={ toggleFollow(artist) }){ Text("Following") }
@@ -1455,7 +1719,7 @@ object HomeCache {
                     Box(Modifier.size(48.dp).clip(CircleShape).background(Cobalt.copy(.45f)),
                         contentAlignment=Alignment.Center){ Icon(Icons.Default.Person,null,tint=Color.White) }
                     Spacer(Modifier.width(12.dp))
-                    Text(artist,color=Color.White,fontWeight=FontWeight.Bold,
+                    Text(artist,color=Ink,fontWeight=FontWeight.Bold,
                         maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f))
                     OutlinedButton(onClick={ toggleFollow(artist) }){ Text("Following") }
                 }
@@ -1489,6 +1753,11 @@ object HomeCache {
             } } } },
         confirmButton={ TextButton(onClick={ if(pl.tracks.isNotEmpty()) player.play(pl.tracks,0); selected=null }){ Text("Play") } },
         dismissButton={ TextButton(onClick={selected=null}){ Text("Close") } }) }
+    selectedAlbum?.let { album ->
+        AlbumDialog(player, album, saved = true,
+            onToggleSave = { onToggleAlbum(album); selectedAlbum = null },
+            onClose = { selectedAlbum = null })
+    }
     if (showParty) PartyDialog(player) { showParty = false }
     if (showTransfer) AlertDialog(onDismissRequest={showTransfer=false},
         title={Text("Import / export playlists")},
@@ -1584,14 +1853,14 @@ object HomeCache {
     var showDetails by remember { mutableStateOf(false) }
     val playerCtx = LocalContext.current
     val artScale by animateFloatAsState(if (player.playing) 1f else .94f, tween(450), label="art")
-    Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding().navigationBarsPadding()) {
+    Box(Modifier.fillMaxSize().background(Color(0xFF171817)).statusBarsPadding().navigationBarsPadding()) {
         // Apple Music style: in lyrics mode the artwork bleeds across the
         // whole screen behind the words - no card, no box, no border.
         if (showLyrics) AsyncImage(t.art, null, Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop, alpha = .38f)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
-            if (showLyrics) listOf(Color.Black.copy(alpha = .62f), Color.Black.copy(alpha = .82f), Bg.copy(alpha = .96f))
-            else listOf(Cobalt.copy(alpha = .55f), Color(0xFF10182E), Bg))))
+            if (showLyrics) listOf(Color.Black.copy(alpha = .62f), Color.Black.copy(alpha = .82f), Color(0xFF171817).copy(alpha = .96f))
+            else listOf(Cobalt.copy(alpha = .55f), Color(0xFF10182E), Color(0xFF171817))))
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().padding(16.dp, 12.dp, 16.dp, 0.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -1601,7 +1870,7 @@ object HomeCache {
                 Column(Modifier.weight(1f)) {
                     Text(if (showLyrics) t.title else "NOW PLAYING", color = Color.White,
                         fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (showLyrics) Text(t.artist, color = Muted, fontSize = 12.sp,
+                    if (showLyrics) Text(t.artist, color = Color(0xFFB8BDB8), fontSize = 12.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 IconButton(onClick = { showLyrics = !showLyrics }) {
@@ -1639,12 +1908,12 @@ object HomeCache {
                                 contentScale = ContentScale.Crop)
                         }
                         Spacer(Modifier.height(10.dp))
-                        Text("Swipe artwork to change song", color = Muted.copy(alpha = .75f), fontSize = 12.sp,
+                        Text("Swipe artwork to change song", color = Color(0xFFB8BDB8).copy(alpha = .75f), fontSize = 12.sp,
                             modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                         Spacer(Modifier.height(16.dp))
                         Text(t.title, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Black,
                             maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
-                        Text(t.artist, color = Muted, fontSize = 16.sp, maxLines = 1,
+                        Text(t.artist, color = Color(0xFFB8BDB8), fontSize = 16.sp, maxLines = 1,
                             overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
                         Spacer(Modifier.height(8.dp))
                     }
@@ -1665,8 +1934,8 @@ object HomeCache {
                 onValueChangeFinished = { scrub?.let { player.seek((it * dur).toLong()) }; scrub = null },
                 colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = Color.White.copy(.3f)))
             Row(Modifier.fillMaxWidth()) {
-                Text(fmt(player.position), color = Muted, fontSize = 12.sp); Spacer(Modifier.weight(1f))
-                Text(fmt(dur), color = Muted, fontSize = 12.sp)
+                Text(fmt(player.position), color = Color(0xFFB8BDB8), fontSize = 12.sp); Spacer(Modifier.weight(1f))
+                Text(fmt(dur), color = Color(0xFFB8BDB8), fontSize = 12.sp)
             }
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically) {
@@ -1680,7 +1949,7 @@ object HomeCache {
                     .clickable { player.toggle() },
                     contentAlignment = Alignment.Center) {
                     if (player.loading) CircularProgressIndicator(color = Cobalt)
-                    else Icon(if (player.playing) Icons.Default.Pause else Icons.Default.PlayArrow, null, tint = Bg, modifier = Modifier.size(40.dp))
+                    else Icon(if (player.playing) Icons.Default.Pause else Icons.Default.PlayArrow, null, tint = Color(0xFF171817), modifier = Modifier.size(40.dp))
                 }
                 IconButton(onClick = { player.next() }, modifier = Modifier.size(56.dp)) { Icon(Icons.Default.SkipNext, "Next", tint = Color.White, modifier = Modifier.size(40.dp)) }
                 IconButton(onClick = { player.repeat = (player.repeat + 1) % 3 }) {
@@ -1699,6 +1968,7 @@ object HomeCache {
                     Icon(if (liked.any { it.id == t.id }) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                     if (liked.any { it.id == t.id }) "Remove from liked songs" else "Add to liked songs", tint = Color.White) }
                 IconButton(onClick = { showQueue = true }) { Icon(Icons.Default.QueueMusic, "Queue", tint = Color.White) }
+                IconButton(onClick = { player.startRadio() }) { Icon(Icons.Default.Radio, "Song radio", tint = Color.White) }
                 IconButton(onClick = { showAdd = true }) { Icon(Icons.Default.PlaylistAdd, "Add to playlist", tint = Color.White) }
                 if (Cloud.canDownload) IconButton(onClick = { player.download(t) }) { Icon(Icons.Default.Download, "Download", tint = Color.White) }
                 IconButton(onClick = { showSleep = true }) { Icon(Icons.Default.Bedtime, "Sleep timer", tint = if (player.sleepAt>0) Accent else Color.White) }
@@ -1965,7 +2235,7 @@ object HomeCache {
                 progress >= start && progress < end
             withStyle(SpanStyle(color = color,
                 shadow = if (glow) Shadow(Color.White.copy(
-                    alpha = if (style == "Glow") .9f else .55f), androidx.compose.ui.geometry.Offset(0f, 0f),
+                    alpha = if (style == "Glow") .9f else .55f), Offset(0f, 0f),
                     if (style == "Glow") 36f else 24f) else null)) {
                 append(word)
             }
@@ -1984,7 +2254,7 @@ object HomeCache {
         verticalArrangement = Arrangement.Center) {
         Image(painterResource(R.drawable.logo), "VIBEIFY logo", Modifier.size(76.dp).clip(RoundedCornerShape(20.dp)), contentScale = ContentScale.Crop)
         Spacer(Modifier.height(18.dp))
-        Text("VIBEIFY is taking a short break", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
+        Text("VIBEIFY is taking a short break", color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Black)
         Text("We will be back soon. Please try again later.", color = Muted)
         Spacer(Modifier.height(24.dp))
         // Always offer a login path so a logged-out admin is never locked
