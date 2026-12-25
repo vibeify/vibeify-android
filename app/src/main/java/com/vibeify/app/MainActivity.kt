@@ -1274,7 +1274,8 @@ object HomeCache {
         dismissButton = { TextButton(onClick = onClose) { Text("Close") } })
 }
 
-typealias Offset = androidx.compose.ui.geometry.Offset
+
 private fun VersionInfo.safe(): VersionInfo = copy(versionName = versionName.orEmpty(), changelog = changelog.orEmpty(), apkUrl = apkUrl.orEmpty())
 
 
+private fun Offset(x: Float, y: Float) = androidx.compose.ui.geometry.Offset.Zero
