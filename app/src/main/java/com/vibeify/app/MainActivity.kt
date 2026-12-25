@@ -24,6 +24,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
+
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -1272,3 +1273,8 @@ object HomeCache {
         } },
         dismissButton = { TextButton(onClick = onClose) { Text("Close") } })
 }
+
+typealias Offset = androidx.compose.ui.geometry.Offset
+private fun VersionInfo.safe(): VersionInfo = copy(versionName = versionName.orEmpty(), changelog = changelog.orEmpty(), apkUrl = apkUrl.orEmpty())
+
+
