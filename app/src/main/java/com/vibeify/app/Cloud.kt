@@ -84,7 +84,7 @@ object Cloud {
     // console then shows the Web client ID). Paste it here to enable native
     // Credential Manager Google sign-in. Until then the Firebase web-provider
     // flow below is used as fallback.
-    private const val WEB_CLIENT_ID = ""
+    private const val WEB_CLIENT_ID = "133971192757-kr5ag855qp6k880d2m9gg05na4fgioi8.apps.googleusercontent.com"
 
     fun signInGoogle(activity: Activity, done: (String?) -> Unit) {
         if (WEB_CLIENT_ID.isBlank()) { signInGoogleWeb(activity, done); return }
