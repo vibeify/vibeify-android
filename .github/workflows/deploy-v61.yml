@@ -1,0 +1,117 @@
+name: Deploy VIBEIFY v6.1
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_STORE_FILE: ${{ runner.temp }}/vibeify-release.jks
+      RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync source from zip (keep signing and workflows)
+        run: |
+          python3 - <<'PY'
+          import os, re, shutil, subprocess, zipfile
+          z = 'vibeify-android-deploy.zip'
+          assert os.path.exists(z), 'zip missing'
+          out = '/tmp/vibeify-src'
+          shutil.rmtree(out, ignore_errors=True)
+          os.makedirs(out)
+          with zipfile.ZipFile(z) as f:
+              print('\n'.join(f.namelist()))
+              f.extractall(out)
+          root = None
+          for dp, dns, fns in os.walk(out):
+              if ('settings.gradle.kts' in fns or 'settings.gradle' in fns) and os.path.exists(os.path.join(dp, 'app')):
+                  root = dp
+                  break
+          full = root is not None
+          if root is None:
+              entries = [os.path.join(out, e) for e in os.listdir(out) if not e.startswith('__MACOSX')]
+              root = entries[0] if len(entries) == 1 and os.path.isdir(entries[0]) else out
+          print('ROOT', root, 'FULL', full)
+          cmd = ['rsync', '-a']
+          if full:
+              cmd.append('--delete')
+          for ex in ['.git/', '.github/', 'vibeify-android-deploy.zip', '*.jks', '*.keystore', 'key.properties', 'local.properties', '.gradle/', 'build/', 'app/build/', 'gradlew', 'gradlew.bat', 'gradle/wrapper/', '__MACOSX/']:
+              cmd += ['--exclude', ex]
+          cmd += [root.rstrip('/') + '/', './']
+          print(' '.join(cmd))
+          subprocess.run(cmd, check=True)
+          os.remove(z)
+          p = 'app/build.gradle.kts'
+          s = open(p).read()
+          s, n1 = re.subn(r'versionCode\s*=\s*\d+', 'versionCode = 26', s)
+          s, n2 = re.subn(r'versionName\s*=\s*"[^"]*"', 'versionName = "6.1"', s)
+          print('version patches', n1, n2)
+          assert n1 and n2
+          if 'RELEASE_STORE_FILE' not in s:
+              env = 'val releaseStoreFile = System.getenv("RELEASE_STORE_FILE")\nval releaseStorePassword = System.getenv("RELEASE_STORE_PASSWORD")\nval releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")\nval releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")\n\n'
+              s = s.replace('android {', env + 'android {', 1)
+              signing = '    signingConfigs {\n        create("release") {\n            if (!releaseStoreFile.isNullOrBlank()) {\n                storeFile = file(releaseStoreFile)\n                storePassword = releaseStorePassword\n                keyAlias = releaseKeyAlias\n                keyPassword = releaseKeyPassword\n            }\n        }\n    }\n'
+              assert '    buildTypes {' in s
+              s = s.replace('    buildTypes {', signing + '    buildTypes {', 1)
+          if 'signingConfig' not in s:
+              s, n3 = re.subn(r'(getByName\("release"\)\s*\{|release\s*\{)', r'\1\n            signingConfig = signingConfigs.getByName("release")', s, count=1)
+              print('signingConfig patch', n3)
+              assert n3
+          open(p, 'w').write(s)
+          print(s)
+          PY
+          git status --short
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Decode release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_B64"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RELEASE_STORE_FILE"
+          test -s "$RELEASE_STORE_FILE"
+      - name: Build signed release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk /tmp/VIBEIFY.apk
+          ls -lh /tmp/VIBEIFY.apk
+      - name: Verify APK version and signature
+        run: |
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          "$AAPT" dump badging /tmp/VIBEIFY.apk | head -n 5
+          "$AAPT" dump badging /tmp/VIBEIFY.apk | grep -q "versionCode='26'"
+          "$AAPT" dump badging /tmp/VIBEIFY.apk | grep -q "versionName='6.1'"
+          "$APKSIGNER" verify --verbose --print-certs /tmp/VIBEIFY.apk
+      - name: Commit synced v6.1 source
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- . ':(exclude)app/build' ':(exclude)build' ':(exclude).gradle'
+          git diff --cached --stat
+          if git diff --cached --quiet; then echo 'No source changes'; else git commit -m "Native app v6.1 (code 26)" && git push; fi
+      - name: Publish GitHub release v6.1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v6.1 >/dev/null 2>&1; then
+            gh release upload v6.1 /tmp/VIBEIFY.apk --clobber
+            gh release edit v6.1 --title "VIBEIFY v6.1" --notes "VIBEIFY Android v6.1 (versionCode 26). Signed release APK."
+          else
+            gh release create v6.1 /tmp/VIBEIFY.apk --title "VIBEIFY v6.1" --notes "VIBEIFY Android v6.1 (versionCode 26). Signed release APK."
+          fi
+          gh release view v6.1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VIBEIFY-v6.1-code26
+          path: /tmp/VIBEIFY.apk
+          if-no-files-found: error
