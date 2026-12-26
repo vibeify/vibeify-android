@@ -29,7 +29,7 @@ android {
         }
     }
     buildTypes {
-        release { isMinifyEnabled = true; isShrinkResources = false; signingConfig = signingConfigs.getByName("debug")
+        release { isMinifyEnabled = true; isShrinkResources = false; signingConfig = if (ksFile != null) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
