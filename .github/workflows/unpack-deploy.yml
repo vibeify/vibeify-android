@@ -1,0 +1,30 @@
+name: Unpack deploy zip
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack and sync Android
+        run: |
+          set -e
+          rm -rf /tmp/and && mkdir /tmp/and
+          unzip -q vibeify-android-deploy.zip -d /tmp/and
+          BUILD=$(find /tmp/and -path '*/app/build.gradle.kts' | head -n1)
+          ROOT=$(dirname $(dirname $BUILD))
+          echo ROOT=$ROOT
+          cp app/build.gradle.kts /tmp/repo-build.kts
+          rsync -a --exclude=.git --exclude=.github --exclude=local.properties --exclude='*.jks' --exclude='*.keystore' $ROOT/ ./
+          if grep -q KEYSTORE_FILE app/build.gradle.kts; then echo ZIP_SIGNING_OK; else cp /tmp/repo-build.kts app/build.gradle.kts; fi
+          sed -i -E 's/versionCode *= *[0-9]+/versionCode = 24/; s/versionName *= *"[^"]*"/versionName = "5.9"/' app/build.gradle.kts
+          grep -E 'versionCode|versionName|KEYSTORE_FILE' app/build.gradle.kts
+          grep -rn 'object Party' app/src/main/java/com/vibeify/app/ || true
+          rm vibeify-android-deploy.zip
+          git config user.name vibeify
+          git config user.email vibeify@users.noreply.github.com
+          git add -A -- ':!.github'
+          git status --short
+          git commit -m "Fix Party/EchoFeatures duplicate, deploy Android v5.9 (24)"
+          git push
