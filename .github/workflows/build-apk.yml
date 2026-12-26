@@ -55,8 +55,8 @@ jobs:
           cp "$APK" VIBEIFY.apk
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -1)
           "$AAPT" dump badging VIBEIFY.apk | grep -E "package:|application-label:"
-          "$AAPT" dump badging VIBEIFY.apk | grep -q "versionCode='24'"
-          "$AAPT" dump badging VIBEIFY.apk | grep -q "versionName='5.9'"
+          "$AAPT" dump badging VIBEIFY.apk | grep -q "versionCode='25'"
+          "$AAPT" dump badging VIBEIFY.apk | grep -q "versionName='6.0'"
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
           "$APKSIGNER" verify --verbose --print-certs VIBEIFY.apk | tee signer.txt
           grep -q 'CN=VIBEIFY' signer.txt
