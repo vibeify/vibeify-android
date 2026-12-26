@@ -9,7 +9,7 @@ concurrency:
   group: android-${{ github.ref }}
   cancel-in-progress: true
 env:
-  GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true -Dorg.gradle.caching=true -Dorg.gradle.workers.max=2 -Xmx6g -Dkotlin.daemon.jvm.options=-Xmx4g
+  GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true -Dorg.gradle.caching=true -Dorg.gradle.workers.max=2 -Xmx3g -Dkotlin.daemon.jvm.options=-Xmx2g
 jobs:
   build:
     runs-on: ubuntu-latest
