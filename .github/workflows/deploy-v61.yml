@@ -6,11 +6,6 @@ permissions:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    env:
-      RELEASE_STORE_FILE: ${{ runner.temp }}/vibeify-release.jks
-      RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-      RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,7 +35,7 @@ jobs:
           cmd = ['rsync', '-a']
           if full:
               cmd.append('--delete')
-          for ex in ['.git/', '.github/', 'vibeify-android-deploy.zip', '*.jks', '*.keystore', 'key.properties', 'local.properties', '.gradle/', 'build/', 'app/build/', 'gradlew', 'gradlew.bat', 'gradle/wrapper/', '__MACOSX/']:
+          for ex in ['.git/', '.github/', 'vibeify-android-deploy.zip', '*.jks', '*.keystore', 'key.properties', 'local.properties', '.gradle/', 'build/', 'app/build/', '__MACOSX/']:
               cmd += ['--exclude', ex]
           cmd += [root.rstrip('/') + '/', './']
           print(' '.join(cmd))
@@ -52,14 +47,14 @@ jobs:
           s, n2 = re.subn(r'versionName\s*=\s*"[^"]*"', 'versionName = "6.1"', s)
           print('version patches', n1, n2)
           assert n1 and n2
-          if 'RELEASE_STORE_FILE' not in s:
-              env = 'val releaseStoreFile = System.getenv("RELEASE_STORE_FILE")\nval releaseStorePassword = System.getenv("RELEASE_STORE_PASSWORD")\nval releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")\nval releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")\n\n'
+          if 'KEYSTORE_FILE' not in s:
+              env = 'val ksFile = System.getenv("KEYSTORE_FILE")\nval ksPassword = System.getenv("KEYSTORE_PASSWORD")\nval ksAlias = System.getenv("KEY_ALIAS")\nval ksKeyPassword = System.getenv("KEY_PASSWORD")\n\n'
               s = s.replace('android {', env + 'android {', 1)
-              signing = '    signingConfigs {\n        create("release") {\n            if (!releaseStoreFile.isNullOrBlank()) {\n                storeFile = file(releaseStoreFile)\n                storePassword = releaseStorePassword\n                keyAlias = releaseKeyAlias\n                keyPassword = releaseKeyPassword\n            }\n        }\n    }\n'
+              signing = '    signingConfigs {\n        create("release") {\n            if (ksFile != null) {\n                storeFile = file(ksFile)\n                storePassword = ksPassword\n                keyAlias = ksAlias\n                keyPassword = ksKeyPassword\n            }\n        }\n    }\n'
               assert '    buildTypes {' in s
               s = s.replace('    buildTypes {', signing + '    buildTypes {', 1)
           if 'signingConfig' not in s:
-              s, n3 = re.subn(r'(getByName\("release"\)\s*\{|release\s*\{)', r'\1\n            signingConfig = signingConfigs.getByName("release")', s, count=1)
+              s, n3 = re.subn(r'(getByName\("release"\)\s*\{|release\s*\{)', r'\1\n            signingConfig = if (ksFile != null) signingConfigs.getByName("release") else signingConfigs.getByName("debug")', s, count=1)
               print('signingConfig patch', n3)
               assert n3
           open(p, 'w').write(s)
@@ -70,18 +65,21 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
       - name: Decode release keystore
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          test -n "$KEYSTORE_B64"
-          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RELEASE_STORE_FILE"
-          test -s "$RELEASE_STORE_FILE"
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          test -s "$RUNNER_TEMP/release.jks"
       - name: Build signed release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          chmod +x gradlew
-          ./gradlew --no-daemon :app:assembleRelease
+          gradle --no-daemon :app:assembleRelease
           cp app/build/outputs/apk/release/app-release.apk /tmp/VIBEIFY.apk
           ls -lh /tmp/VIBEIFY.apk
       - name: Verify APK version and signature
