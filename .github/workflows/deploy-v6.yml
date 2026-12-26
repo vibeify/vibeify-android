@@ -83,7 +83,7 @@ jobs:
               return None
           repo_path = Path('app/build.gradle.kts')
           repo = repo_path.read_text()
-          assert 'RELEASE_KEYSTORE_BASE64' in repo and 'signingConfigs' in repo
+          assert 'KEYSTORE_FILE' in repo and 'signingConfigs' in repo
           if app_g:
               zt = app_g.read_text(errors='ignore')
               zb = block(zt, 'dependencies'); rb = block(repo, 'dependencies')
@@ -95,7 +95,7 @@ jobs:
           repo = re.sub(r'versionCode\s*=\s*\d+', 'versionCode = 25', repo)
           repo = re.sub(r'versionName\s*=\s*"[^"]*"', 'versionName = "6.0"', repo)
           assert 'versionCode = 25' in repo and 'versionName = "6.0"' in repo
-          assert 'RELEASE_KEYSTORE_BASE64' in repo and 'signingConfig = signingConfigs.getByName("release")' in repo
+          assert 'KEYSTORE_FILE' in repo and 'signingConfig = signingConfigs.getByName("release")' in repo
           repo_path.write_text(repo)
           print('MERGED app/build.gradle.kts:\n', repo)
           for wf in ['.github/workflows/build-apk.yml', '.github/workflows/publish-apk.yml']:
