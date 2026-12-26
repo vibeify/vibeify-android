@@ -20,7 +20,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 
 data class Track(val id: String = "", val title: String = "", val artist: String = "",
-    val duration: Int = 0, val artworkURL: String? = null, val albumArtworkURL: String? = null) {
+    val duration: Int = 0, val artworkURL: String? = null, val albumArtworkURL: String? = null,
+    // External catalog (iTunes/Deezer) tracks: playback resolves through
+    // Saavn by title+artist, previewUrl is the 30s last-resort fallback.
+    val source: String? = null, val previewUrl: String? = null) {
     // Cleartext is disabled in the manifest; upgrade any http artwork
     // URL the API returns (the CDNs all serve the same file over https).
     val art get() = (artworkURL ?: albumArtworkURL ?: "")
@@ -57,6 +60,24 @@ interface LrcApi {
 interface OvhApi {
     @GET("v1/{artist}/{title}") suspend fun get(@Path("artist") artist: String, @Path("title") title: String): OvhResponse
 }
+// Free no-key catalog APIs (metadata only; playback via Saavn match).
+data class ItunesResponse(val results: List<ItunesTrack>? = null)
+data class ItunesTrack(val trackName: String? = null, val artistName: String? = null,
+    val trackTimeMillis: Long? = null, val artworkUrl100: String? = null, val previewUrl: String? = null)
+data class DeezerResponse(val data: List<DeezerTrack>? = null)
+data class DeezerTrack(val title: String? = null, val duration: Int? = null, val preview: String? = null,
+    val artist: DeezerArtist? = null, val album: DeezerAlbum? = null)
+data class DeezerArtist(val name: String? = null)
+data class DeezerAlbum(val cover_big: String? = null, val cover_medium: String? = null)
+interface ItunesApi {
+    @GET("search") suspend fun search(@Query("term") term: String, @Query("media") media: String,
+        @Query("entity") entity: String, @Query("limit") limit: Int, @Query("country") country: String): ItunesResponse
+}
+interface DeezerApi {
+    @GET("search") suspend fun search(@Query("q") q: String, @Query("limit") limit: Int,
+        @Query("index") index: Int): DeezerResponse
+    @GET("chart/0/tracks") suspend fun chart(@Query("limit") limit: Int): DeezerResponse
+}
 interface VersionApi { @GET("version.json") suspend fun get(): VersionInfo }
 
 object Api {
@@ -76,6 +97,8 @@ object Api {
     val lrc: LrcApi = make("https://lrclib.net/", LrcApi::class.java)
     val ovh: OvhApi = make("https://api.lyrics.ovh/", OvhApi::class.java)
     val version: VersionApi = make("https://vibeify.github.io/", VersionApi::class.java)
+    val itunes: ItunesApi = make("https://itunes.apple.com/", ItunesApi::class.java)
+    val deezer: DeezerApi = make("https://api.deezer.com/", DeezerApi::class.java)
 
     // Gson can inject nulls into non-null Kotlin fields when the API omits a
     // field; sanitise every track so UI/player code can never NPE on a tap.
@@ -85,7 +108,8 @@ object Api {
     private fun Track.safe() = copy(id = id.orEmpty().trim(), title = title.orEmpty().ifBlank { "Unknown song" },
         artist = artist.orEmpty().ifBlank { "Unknown artist" },
         duration = duration.coerceIn(0, 6 * 60 * 60),
-        artworkURL = safeArt(artworkURL), albumArtworkURL = safeArt(albumArtworkURL))
+        artworkURL = safeArt(artworkURL), albumArtworkURL = safeArt(albumArtworkURL),
+        previewUrl = safeArt(previewUrl))
 
     /**
      * Central retry policy for the music API: up to 3 attempts on network
@@ -148,6 +172,60 @@ object Api {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = mutableMapOf<String, Deferred<List<Track>>>()
 
+
+    // External id carries title+artist (same format as website) so a
+    // liked/queued catalog track still resolves after app restart.
+    private fun b64(s: String): String = android.util.Base64.encodeToString(
+        s.toByteArray(Charsets.UTF_8),
+        android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
+    private fun unb64(s: String): String = String(
+        android.util.Base64.decode(s, android.util.Base64.URL_SAFE), Charsets.UTF_8)
+    private fun extId(title: String, artist: String) = "ext1.${b64(title.take(120))}.${b64(artist.take(120))}"
+    private fun parseExtId(id: String): Pair<String, String>? {
+        val parts = id.split(".")
+        if (parts.size != 3 || parts[0] != "ext1") return null
+        return try { unb64(parts[1]) to unb64(parts[2]) } catch (e: Exception) { null }
+    }
+    private val previews = mutableMapOf<String, String>()
+
+    /** iTunes + Deezer merged catalog; either failing never empties Saavn. */
+    private suspend fun catalogSearch(q: String, page: Int = 0): List<Track> {
+        val itunesP = ioScope.async {
+            if (page > 0) emptyList() else try {
+                itunes.search(q, "music", "song", 50, "IN").results.orEmpty()
+                    .filter { !it.trackName.isNullOrBlank() && !it.artistName.isNullOrBlank() }
+                    .map { r ->
+                        val id = extId(r.trackName!!.trim(), r.artistName!!.trim())
+                        r.previewUrl?.let { synchronized(previews) { previews[id] = it } }
+                        Track(id, r.trackName.trim(), r.artistName.trim(),
+                            ((r.trackTimeMillis ?: 0L) / 1000).toInt(),
+                            r.artworkUrl100?.replace("100x100", "600x600"), null, "itunes", r.previewUrl)
+                    }
+            } catch (e: CancellationException) { throw e } catch (e: Throwable) { emptyList() }
+        }
+        val deezerP = ioScope.async {
+            try {
+                deezer.search(q, 50, page * 50).data.orEmpty()
+                    .filter { !it.title.isNullOrBlank() && !it.artist?.name.isNullOrBlank() }
+                    .map { r ->
+                        val id = extId(r.title!!.trim(), r.artist!!.name!!.trim())
+                        r.preview?.let { synchronized(previews) { previews[id] = it } }
+                        Track(id, r.title.trim(), r.artist.name.trim(), r.duration ?: 0,
+                            r.album?.cover_big ?: r.album?.cover_medium, null, "deezer", r.preview)
+                    }
+            } catch (e: CancellationException) { throw e } catch (e: Throwable) { emptyList() }
+        }
+        return (itunesP.await() + deezerP.await()).map { it.safe() }
+    }
+
+    /** Paginated catalog page for infinite scroll (Deezer index). */
+    suspend fun searchMore(query: String, page: Int): List<Track> {
+        val q = query.trim().take(120)
+        if (q.isBlank() || page < 1) return emptyList()
+        return catalogSearch(q, page)
+            .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
+    }
+
     suspend fun search(rawQuery: String): List<Track> {
         // Validate + bound input before it reaches the network.
         val q = rawQuery.trim().replace(Regex("\\s+"), " ").take(120)
@@ -156,12 +234,16 @@ object Api {
         searchCache.get(key, 10 * 60 * 1000L)?.let { return it }
         val deferred = synchronized(inFlight) {
             inFlight.getOrPut(key) { ioScope.async {
-                val r = withRetry("search") {
+                // Saavn + free iTunes/Deezer catalogs in parallel: far
+                // more songs per row/search than Saavn alone returns.
+                val catalogP = async { catalogSearch(q) }
+                val saavnTracks = withRetry("search") {
                     saavn.search(q).tracks.orEmpty().map { it.safe() }.filter { it.id.isNotBlank() }
-                        .distinctBy { it.id }
-                        .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
-                        .take(100)
                 } ?: emptyList()
+                val r = (saavnTracks + catalogP.await())
+                    .distinctBy { it.id }
+                    .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
+                    .take(150)
                 if (r.isNotEmpty()) searchCache.put(key, r, 10 * 60 * 1000L)
                 r
             } }
@@ -177,7 +259,18 @@ object Api {
      */
     suspend fun stream(trackId: String): String? {
         val id = trackId.trim()
-        if (id.isBlank() || id.length > 200) return null
+        if (id.isBlank() || id.length > 512) return null
+        if (id.startsWith("ext1.")) {
+            // Catalog track: match on Saavn by title+artist, else preview.
+            val meta = parseExtId(id)
+            if (meta != null) {
+                for (q in listOf("${meta.first} ${meta.second}", meta.first)) {
+                    val found = search(q).firstOrNull { !it.id.startsWith("ext1.") }
+                    if (found != null) stream(found.id)?.let { return it }
+                }
+            }
+            return synchronized(previews) { previews[id] }
+        }
         val url = withRetry("stream") { saavn.stream(id).url } ?: return null
         // Stream validation: https only (http upgraded), real host, bounded.
         val clean = url?.trim()
