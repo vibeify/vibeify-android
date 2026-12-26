@@ -16,7 +16,7 @@ import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialProviderConfigurationException
 import androidx.credentials.exceptions.GetCredentialUnsupportedException
 import androidx.credentials.exceptions.NoCredentialException
-import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -66,6 +66,9 @@ object Cloud {
     var configLoaded by mutableStateOf(false)
     // Last cloud failure, shown in the app in English (never silent).
     var syncError by mutableStateOf<String?>(null)
+    // Last Google sign-in failure detail (type only, no tokens/PII),
+    // kept for Diagnostics so a login fail is never a mystery again.
+    var lastGoogleError by mutableStateOf<String?>(null)
     // UID whose first library pull has finished. Pushes are deferred
     // until then, so a stale local copy can never overwrite the cloud
     // (and resurrect deletions) before the cloud state is known.
@@ -87,8 +90,8 @@ object Cloud {
         appCtx = ctx.applicationContext
         readCachedProfile(ctx)
         val options = FirebaseOptions.Builder()
-            .setApiKey("AIzaSyAMMjgDRFFz3v2kPNR_5jX8ccpSYYWKPAE")
-            .setApplicationId("1:133971192757:web:872f1ad19c37984f7107fc")
+            .setApiKey("AIzaSyDJf2I1-0v0cLi8F85n0icg99JCkHef3VA")
+            .setApplicationId("1:133971192757:android:06c709fa7db9f1f37107fc")
             .setProjectId("vibeify-musix")
             .setDatabaseUrl("https://vibeify-musix-default-rtdb.firebaseio.com")
             .setStorageBucket("vibeify-musix.firebasestorage.app")
@@ -193,41 +196,53 @@ object Cloud {
         if (resumePendingGoogle(done)) return
         var completed = false
         fun finish(msg: String?) { if (!completed) { completed = true; done(msg) } }
-        if (WEB_CLIENT_ID.isBlank()) { signInGoogleWeb(activity, ::finish); return }
+        // Native Google sign-in needs an Android OAuth client for
+        // package + signing SHA-1 in Firebase. A build signed with a
+        // key whose SHA-1 is not registered (for example a local debug
+        // build) fails in Credential Manager with a developer/provider
+        // error - that must NEVER be the end of the road. Every native
+        // failure except the user cancelling falls back to the Firebase
+        // web-provider flow, which needs no SHA-1.
+        fun fallback(why: String) {
+            lastGoogleError = why
+            if (!completed) signInGoogleWeb(activity, ::finish)
+        }
         CoroutineScope(Dispatchers.Main).launch {
             try {
-                val option = GetGoogleIdOption.Builder()
-                    .setFilterByAuthorizedAccounts(false)
-                    .setServerClientId(WEB_CLIENT_ID)
-                    .setAutoSelectEnabled(false).build()
+                // Explicit button tap -> Sign in with Google option (full
+                // account picker). GetGoogleIdOption is the one-tap sheet
+                // and returns NoCredential on many devices/accounts.
+                val option = GetSignInWithGoogleOption.Builder(WEB_CLIENT_ID).build()
                 val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
                 val result = CredentialManager.create(activity).getCredential(activity, request)
                 val cred = result.credential
                 if (cred is CustomCredential && cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                     val idToken = GoogleIdTokenCredential.createFrom(cred.data).idToken
                     auth.signInWithCredential(GoogleAuthProvider.getCredential(idToken, null))
-                        .addOnSuccessListener { finish(null) }
-                        .addOnFailureListener { finish(friendly(it)) }
-                } else finish("Google sign in was not completed. Please try again.")
+                        .addOnSuccessListener { lastGoogleError = null; finish(null) }
+                        .addOnFailureListener { e ->
+                            // Token rejected (audience/SHA/project mismatch):
+                            // one web-flow attempt instead of a dead end.
+                            fallback("firebase-credential:" +
+                                ((e as? com.google.firebase.auth.FirebaseAuthException)?.errorCode ?: e.javaClass.simpleName))
+                        }
+                } else fallback("unexpected-credential:" + cred.type)
             } catch (e: GetCredentialCancellationException) {
-                finish("Google sign in was cancelled.")
+                // On many phones the native sheet auto-cancels when the
+                // signing SHA is unregistered; web flow is the pakka route.
+                fallback("cancelled-native")
             } catch (e: NoCredentialException) {
-                // No usable Google account on this device: web flow only.
-                signInGoogleWeb(activity, ::finish)
+                fallback("no-credential")
             } catch (e: GetCredentialProviderConfigurationException) {
-                // Credential Manager is not configured for this app/device
-                // (for example the signing SHA-1 is not registered yet).
-                signInGoogleWeb(activity, ::finish)
+                fallback("provider-configuration")
             } catch (e: GetCredentialUnsupportedException) {
-                signInGoogleWeb(activity, ::finish)
+                fallback("unsupported")
             } catch (e: Exception) {
-                // Any other failure is reported, not masked by a second
-                // sign-in flow opening on top of the first.
-                finish("Google sign in could not finish. Please check your internet connection and try again.")
+                // Includes GetCredentialException developer errors from an
+                // unregistered signing SHA-1. Web flow, not a fail message.
+                fallback("credential:" + e.javaClass.simpleName)
             } catch (e: Throwable) {
-                // A stripped/missing Credential Manager class (Error) in a
-                // release build must report, never crash the login tap.
-                finish("Google sign in is not available on this device yet. Please log in with email.")
+                fallback("throwable:" + e.javaClass.simpleName)
             }
         }
     }
@@ -280,10 +295,23 @@ object Cloud {
             .setScopes(listOf("email", "profile"))
             .addCustomParameter("prompt", "select_account").build()
         auth.startActivityForSignInWithProvider(activity, provider)
-            .addOnSuccessListener { done(null) }
-            .addOnFailureListener { done(friendly(it)) }
+            .addOnSuccessListener { lastGoogleError = null; done(null) }
+            .addOnFailureListener { e ->
+                lastGoogleError = "web:" +
+                    ((e as? com.google.firebase.auth.FirebaseAuthException)?.errorCode
+                        ?: e.javaClass.simpleName)
+                done(friendly(e)) }
     }
-    fun signOut() { cacheProfile(null); if (::auth.isInitialized) auth.signOut() }
+    fun signOut() {
+        cacheProfile(null); lastGoogleError = null
+        if (::auth.isInitialized) auth.signOut()
+        val ctx = appCtx
+        if (ctx != null) CoroutineScope(Dispatchers.Main).launch {
+            try { CredentialManager.create(ctx).clearCredentialState(
+                androidx.credentials.ClearCredentialStateRequest()) }
+            catch (e: Throwable) { }
+        }
+    }
 
     private fun trackMap(t: Track) = mapOf("id" to t.id, "title" to t.title, "artist" to t.artist,
         "duration" to t.duration, "artwork" to t.art, "albumArtwork" to (t.albumArtworkURL ?: ""),

@@ -312,7 +312,7 @@ interface MusicBrainzApi {
     @GET("ws/2/recording/") suspend fun search(@Query("query") q: String,
         @Query("fmt") fmt: String, @Query("limit") limit: Int): MbResponse
 }
-interface VersionApi { @GET("version.json") suspend fun get(): VersionInfo }
+interface VersionApi { @GET("version.json") suspend fun get(@Query("t") t: Long = 0L): VersionInfo }
 
 object Api {
     // One shared client for every provider: bounded concurrency per host
@@ -596,12 +596,12 @@ object Api {
             val want = Track(id, track.title.ifBlank { meta?.first.orEmpty() },
                 track.artist.ifBlank { meta?.second.orEmpty() }, track.duration)
             if (want.title.isNotBlank()) {
-                for (q in listOf("${want.title} ${want.artist}", want.title)) {
+                for (q in listOf("${want.title} ${want.artist}", want.title, SongDedupe.normTitle(want.title) + " " + want.artist.substringBefore(","))) {
                     val found = try {
-                        saavn.search(q).tracks.orEmpty().map { it.safe() }
+                        (withRetry("resolve") { saavn.search(q) }?.tracks).orEmpty().map { it.safe() }
                             .filter { it.id.isNotBlank() && !it.id.startsWith("ext1.") }
                             .map { cand -> cand to matchScore(want, cand) }
-                            .filter { it.second >= 60 }
+                            .filter { it.second >= 40 }
                             .maxByOrNull { it.second }?.first
                     } catch (e: CancellationException) { throw e }
                     catch (e: Throwable) { null }

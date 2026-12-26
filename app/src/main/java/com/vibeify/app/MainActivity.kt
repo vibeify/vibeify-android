@@ -364,7 +364,7 @@ class PlayerState(context: Context) {
             .setAlbumTitle("VIBEIFY").setIsPlayable(true)
         if (t.art.isNotBlank()) meta.setArtworkUri(Uri.parse(t.art))
         return MediaItem.Builder().setUri(url).setMediaId(t.id)
-            .setCustomCacheKey(t.id).setMediaMetadata(meta.build()).build()
+            .setCustomCacheKey(t.id.hashCode().toString()).setMediaMetadata(meta.build()).build()
     }
     // Neighbours that can be queued in the service ahead of time. Shuffle
     // (random pick) and repeat-one keep the old UI-driven advance instead.
@@ -537,11 +537,15 @@ class PlayerState(context: Context) {
             while (c == null && waited < 5000) { delay(150); waited += 150; c = controller }
             if (gen != generation) return@launch
             if (c == null) { loading = false; starting = false; error = "Player is still starting. Please tap again."; return@launch }
-            val url = withContext(Dispatchers.IO) { try { Api.stream(t) }
+            val local = t.previewUrl?.takeIf {
+                it.startsWith("content://") || it.startsWith("file://") }
+            val url = local ?: withContext(Dispatchers.IO) { try { Api.stream(t) }
                 catch (e: CancellationException) { throw e }
                 catch (e: Throwable) { null } }
             if (gen != generation) return@launch // a newer tap superseded this one
-            if (url.isNullOrBlank() || !(url.startsWith("http://") || url.startsWith("https://"))) {
+            if (url.isNullOrBlank() || !(url.startsWith("http://") ||
+                    url.startsWith("https://") || url.startsWith("content://") ||
+                    url.startsWith("file://"))) {
                 // Bounded skip: never loop forever through a dead queue.
                 loading = false; starting = false
                 if (!(++consecutiveFailures < 3 && queue.size > 1 && advance()))
@@ -550,7 +554,7 @@ class PlayerState(context: Context) {
             }
             try {
                 windowToken++ // cancel preloads for the previous track
-                c.setMediaItem(mediaItem(t, httpsUrl(url))); windowIndices = listOf(index)
+                c.setMediaItem(mediaItem(t, if (local != null) url else httpsUrl(url))); windowIndices = listOf(index)
                 c.prepare()
                 if (pendingSeekMs > 3000) c.seekTo(pendingSeekMs)
                 pendingSeekMs = 0; persistQueue()
@@ -730,7 +734,9 @@ class PlayerState(context: Context) {
                 else
                     req.setDestinationInExternalFilesDir(ctx, Environment.DIRECTORY_MUSIC, "VIBEIFY/$safeName$ext")
                 (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
-                Toast.makeText(ctx, "Download started", Toast.LENGTH_SHORT).show()
+                recordDownload(ctx, t, "$safeName$ext")
+                Toast.makeText(ctx, "Downloading for offline listening",
+                    Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 error = "Download could not start."
                 Toast.makeText(ctx, "Download could not start", Toast.LENGTH_SHORT).show()
@@ -1149,6 +1155,7 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     var recent by remember { mutableStateOf(loadTracks(ctx, "recent", initialUid ?: "guest")) }
     var playlists by remember { mutableStateOf(loadPlaylists(ctx, initialUid ?: "guest")) }
     var showAuth by remember { mutableStateOf(false) }
+    var showOnboarding by remember { mutableStateOf(!prefBool(ctx,"onboardingDone",false)) }
     var liked by remember { mutableStateOf(loadLiked(ctx, initialUid ?: "guest")) }
     var savedAlbums by remember { mutableStateOf(
         loadSavedAlbums(ctx, initialUid ?: "guest")) }
@@ -1240,21 +1247,27 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
     var showPlayer by remember { mutableStateOf(false) }
     var update by remember { mutableStateOf<VersionInfo?>(null) }
     LaunchedEffect(Unit) {
-        delay(1500)
+        delay(1200)
         try {
-            val v = withContext(Dispatchers.IO) { Api.version.get().safe() }
-            val prefs = ctx.getSharedPreferences("vibeify", 0)
+            // Cache-busting timestamp: version.json must be fresh on
+            // every app open, never a stale cached copy.
+            val v = withContext(Dispatchers.IO) {
+                Api.version.get(System.currentTimeMillis()).safe() }
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            // The once-a-day date is written only when the popup is
-            // dismissed (see dismissUpdate), never before it is seen.
-            if ((v.versionCode ?: 0) > BuildConfig.VERSION_CODE &&
-                prefString(ctx, "updatePopupDate", "") != today) update = v
+            val remote = v.versionCode ?: 0
+            // Show when a newer version exists. Skip silences that
+            // version for the rest of the day only; an even newer
+            // version the same day still pops up.
+            if (remote > BuildConfig.VERSION_CODE &&
+                !(prefInt(ctx, "updateSkippedVersion", 0) >= remote &&
+                    prefString(ctx, "updatePopupDate", "") == today)) update = v
         } catch (e: Throwable) { }
     }
     fun dismissUpdate() {
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         ctx.getSharedPreferences("vibeify", 0).edit()
-            .putString("updatePopupDate", today).apply()
+            .putString("updatePopupDate", today)
+            .putInt("updateSkippedVersion", update?.versionCode ?: 0).apply()
         update = null
     }
     fun toggleLike(t: Track) {
@@ -1394,20 +1407,100 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 onNotInterested = { notInterested(it) }) { showPlayer = false }
         }
         if (showAuth) AuthDialog { showAuth = false }
+        if (showOnboarding) OnboardingDialog(libraryScope) { showOnboarding = false }
         update?.let { v ->
             AlertDialog(onDismissRequest = { dismissUpdate() },
                 title = { Text("New version available • v${v.versionName.orEmpty()}") },
                 text = { Text(v.changelog.orEmpty().ifBlank { "A new version of VIBEIFY is ready with improvements and fixes." }, modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) },
                 confirmButton = { TextButton(onClick = {
-                    // Never crash on a blank/malformed update URL or missing browser.
-                    val apk = v.apkUrl.orEmpty()
-                    try { if (apk.startsWith("https://"))
-                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(apk))) }
-                    catch (e: Exception) { }
-                    dismissUpdate() }) { Text("Update") } },
+                    downloadApk(ctx, v.apkUrl.orEmpty())
+                    dismissUpdate() }) { Text("Download update") } },
                 dismissButton = { TextButton(onClick = { dismissUpdate() }) { Text("Skip") } })
         }
     }
+}
+
+/** Direct APK download for the update popup / Settings: the file
+ *  downloads in the background with a notification, no browser tab. */
+fun downloadApk(ctx: Context, url: String) {
+    val apk = url.ifBlank { "https://vibeify.github.io/vibeify.apk" }
+    try {
+        val req = DownloadManager.Request(Uri.parse(apk))
+            .setTitle("VIBEIFY update")
+            .setDescription("Downloading the latest VIBEIFY app")
+            .setMimeType("application/vnd.android.package-archive")
+            .setNotificationVisibility(
+                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+        if (android.os.Build.VERSION.SDK_INT >= 29)
+            req.setDestinationInExternalPublicDir(
+                Environment.DIRECTORY_DOWNLOADS, "VIBEIFY.apk")
+        else req.setDestinationInExternalFilesDir(ctx,
+            Environment.DIRECTORY_DOWNLOADS, "VIBEIFY.apk")
+        (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager)
+            .enqueue(req)
+        Toast.makeText(ctx,
+            "Downloading update. Tap the notification to install.",
+            Toast.LENGTH_LONG).show()
+    } catch (e: Exception) {
+        try { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(apk))) }
+        catch (e2: Exception) {
+            Toast.makeText(ctx, "Download could not start. Please try again.",
+                Toast.LENGTH_SHORT).show() }
+    }
+}
+
+data class DownloadedSong(val track: Track, val fileName: String,
+    val uri: String?)
+fun recordDownload(ctx: Context, t: Track, fileName: String) {
+    try {
+        val prefs = ctx.getSharedPreferences("vibeify", 0)
+        val arr = JSONArray(prefs.getString("downloads", "[]"))
+        val out = JSONArray()
+        out.put(JSONObject().put("id", t.id).put("title", t.title)
+            .put("artist", t.artist).put("duration", t.duration)
+            .put("art", t.art).put("file", fileName))
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("file") != fileName) out.put(o) }
+        prefs.edit().putString("downloads", out.toString()).apply()
+    } catch (e: Throwable) { }
+}
+fun loadDownloads(ctx: Context): List<DownloadedSong> = try {
+    val arr = JSONArray(ctx.getSharedPreferences("vibeify", 0)
+        .getString("downloads", "[]"))
+    (0 until arr.length()).map { i ->
+        val o = arr.getJSONObject(i)
+        val file = o.optString("file")
+        // Find the finished file in MediaStore (public Music/VIBEIFY).
+        var uri: String? = null
+        try {
+            ctx.contentResolver.query(
+                android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(android.provider.MediaStore.Audio.Media._ID),
+                android.provider.MediaStore.Audio.Media.DISPLAY_NAME + "=?",
+                arrayOf(file), null)?.use { c ->
+                if (c.moveToFirst()) uri = android.content.ContentUris
+                    .withAppendedId(
+                        android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        c.getLong(0)).toString() }
+        } catch (e: Throwable) { }
+        DownloadedSong(Track(o.optString("id"), o.optString("title"),
+            o.optString("artist"), o.optInt("duration"), o.optString("art"),
+            null, null, uri), file, uri)
+    }.filter { it.fileName.isNotBlank() }
+} catch (e: Throwable) { emptyList() }
+fun removeDownload(ctx: Context, d: DownloadedSong) {
+    try { d.uri?.let { ctx.contentResolver.delete(Uri.parse(it), null, null) } }
+    catch (e: Throwable) { }
+    try {
+        val prefs = ctx.getSharedPreferences("vibeify", 0)
+        val arr = JSONArray(prefs.getString("downloads", "[]"))
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("file") != d.fileName) out.put(o) }
+        prefs.edit().putString("downloads", out.toString()).apply()
+    } catch (e: Throwable) { }
 }
 
 @Composable fun Header() {
@@ -1627,7 +1720,7 @@ private data class HomeClaimed(
                     Text("Feel the music", color = Color.White, fontSize = 26.sp,
                         fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp)
                     Spacer(Modifier.height(4.dp))
-                    Text("Songs, synced lyrics and mixes made for you.",
+                    Text("MUSIC HAS A NEW FEELING. Songs, synced lyrics and mixes made for you.",
                         color = Color.White.copy(alpha = .72f), fontSize = 14.sp)
                     Spacer(Modifier.height(16.dp))
                     Row {
@@ -1802,14 +1895,20 @@ private data class HomeClaimed(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable fun TrackListItem(tracks: List<Track>, i: Int, player: PlayerState) {
     val t = tracks[i]
+    val ctx = LocalContext.current
+    var menu by remember(t.id) { mutableStateOf(false) }
+    Box {
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
         .background(if (player.current?.id == t.id) Ink.copy(alpha = .07f) else Color.Transparent)
         .semantics(mergeDescendants = true) { role = Role.Button
             contentDescription = "Play ${t.title} by ${t.artist}" +
                 if (player.current?.id == t.id) ", now playing" else "" }
-        .clickable { player.play(tracks, i) }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        .combinedClickable(onClick = { player.play(tracks, i) },
+            onLongClick = { menu = true }).padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
         Artwork(t.art, Modifier.size(52.dp).clip(RoundedCornerShape(6.dp)))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -1819,6 +1918,26 @@ private data class HomeClaimed(
         }
         if (player.current?.id == t.id && player.playing) Icon(Icons.Default.GraphicEq, "Now playing", tint = Accent)
         Text(fmt(t.duration * 1000L), color = Muted, fontSize = 12.sp)
+    }
+    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        DropdownMenuItem(text = { Text("Play") },
+            leadingIcon = { Icon(Icons.Default.PlayArrow, null) },
+            onClick = { menu = false; player.play(tracks, i) })
+        DropdownMenuItem(text = { Text("Play next") },
+            leadingIcon = { Icon(Icons.Default.SkipNext, null) },
+            onClick = { menu = false; player.addToQueue(t, playNext = true) })
+        DropdownMenuItem(text = { Text("Add to queue") },
+            leadingIcon = { Icon(Icons.Default.QueueMusic, null) },
+            onClick = { menu = false; player.addToQueue(t) })
+        if (Cloud.canDownload) DropdownMenuItem(
+            text = { Text("Download for offline") },
+            leadingIcon = { Icon(Icons.Default.Download, null) },
+            onClick = { menu = false; player.download(t) })
+        DropdownMenuItem(text = { Text("Share song") },
+            leadingIcon = { Icon(Icons.Default.Share, null) },
+            onClick = { menu = false; shareText(ctx, t.title,
+                "${t.title} by ${t.artist} - listen on VIBEIFY") })
+    }
     }
 }
 
@@ -2043,10 +2162,13 @@ private data class HomeClaimed(
         tracks = withContext(Dispatchers.IO) { Api.search(m) }; loading = false } }
     Column(Modifier.fillMaxSize()) {
         Header(); SectionTitle("Discover")
-        val moods = listOf("Romantic" to Color(0xFF8E2A4E), "Party" to Color(0xFF6A3DF0), "Sad" to Color(0xFF274060),
-            "Punjabi" to Color(0xFFB45A12), "Workout" to Color(0xFF14663F), "Old Gold" to Color(0xFF7A5A12),
-            "Tamil" to Color(0xFF0E5A6D), "Hip-Hop" to Color(0xFF4A2E12))
-        LazyVerticalGrid(GridCells.Fixed(2), Modifier.padding(horizontal = 20.dp).height(360.dp),
+        val moods = listOf("Trending" to Color(0xFF24365E), "Bollywood" to Color(0xFF8E2A4E),
+            "Punjabi" to Color(0xFFB45A12), "Bhojpuri" to Color(0xFF7A5A12),
+            "Hip-Hop" to Color(0xFF4A2E12), "Pop" to Color(0xFF6A3DF0),
+            "Indie" to Color(0xFF14663F), "Electronic" to Color(0xFF0E5A6D),
+            "Rock" to Color(0xFF5A1F1F), "Classical" to Color(0xFF274060),
+            "Romantic" to Color(0xFF8E2A4E), "International" to Color(0xFF24365E))
+        LazyVerticalGrid(GridCells.Fixed(2), Modifier.padding(horizontal = 20.dp).height(430.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             items(moods) { (name, color) ->
                 Box(Modifier.height(84.dp).clip(RoundedCornerShape(10.dp))
@@ -2097,6 +2219,7 @@ private data class HomeClaimed(
     val libCtx = LocalContext.current
     var renaming by remember { mutableStateOf<Playlist?>(null) }
     var selectedAlbum by remember { mutableStateOf<Album?>(null) }
+    var showSettings by remember { mutableStateOf(false) }
     var renameText by remember { mutableStateOf("") }
     // Followed artists, stored per account scope on this device.
     var followed by remember(scope) { mutableStateOf(
@@ -2158,7 +2281,13 @@ private data class HomeClaimed(
     // an unbounded playlist section pushed Liked Songs off the bottom on
     // small screens (and with many playlists) with no way to reach it.
     LazyColumn(Modifier.fillMaxSize()) {
-        item { Header(); SectionTitle("Library") }
+        item { Header()
+            Row(Modifier.fillMaxWidth().padding(end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { SectionTitle("Library") }
+                IconButton(onClick = { showSettings = true },
+                    modifier = Modifier.size(44.dp)) {
+                    Icon(Icons.Default.Settings, "Settings", tint = Ink) } } }
         item {
             Box(Modifier.padding(horizontal=20.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Card).padding(18.dp)) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
@@ -2235,6 +2364,10 @@ private data class HomeClaimed(
                         DropdownMenuItem(text={ Text("Rename") },
                             leadingIcon={ Icon(Icons.Default.Edit,null) },
                             onClick={ menu=false; renaming=pl; renameText=pl.name })
+                        DropdownMenuItem(text={ Text("Duplicate playlist") },
+                            onClick={ menu=false; if(playlists.size<100) onPlaylists(listOf(pl.copy(id=java.util.UUID.randomUUID().toString(),name=pl.name+" copy",createdAt=System.currentTimeMillis()))+playlists) })
+                        DropdownMenuItem(text={ Text("Share playlist") },
+                            onClick={ menu=false; shareText(libCtx, pl.name, pl.name+" on VIBEIFY\n"+pl.tracks.joinToString("\n"){it.title+" - "+it.artist}) })
                         DropdownMenuItem(text={ Text("Delete playlist") },
                             leadingIcon={ Icon(Icons.Default.Delete,null) },
                             onClick={ menu=false; onPlaylists(playlists.filter{it.id!=pl.id}) })
@@ -2242,6 +2375,46 @@ private data class HomeClaimed(
                 }
             }
         }
+        item { SectionTitle("Downloads") }
+        item {
+            var downloads by remember { mutableStateOf<List<DownloadedSong>>(emptyList()) }
+            LaunchedEffect(Unit) {
+                downloads = withContext(Dispatchers.IO) { loadDownloads(libCtx) } }
+            val ready = downloads.filter { it.uri != null }
+            Column(Modifier.padding(horizontal = 20.dp)) {
+                if (downloads.isEmpty())
+                    Text("Downloaded songs play offline here, even without internet.",
+                        color = Muted, fontSize = 13.sp)
+                else {
+                    if (ready.isNotEmpty()) Button(
+                        onClick = { player.play(ready.map { it.track }, 0) },
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) {
+                        Icon(Icons.Default.PlayArrow, null)
+                        Text(" Play all offline", fontWeight = FontWeight.Bold) }
+                    downloads.forEachIndexed { di, d ->
+                        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Artwork(d.track.art,
+                                Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)))
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f).clickable(enabled = d.uri != null) {
+                                    val at = ready.indexOf(d)
+                                    if (at >= 0) player.play(ready.map { it.track }, at) }) {
+                                Text(d.track.title, color = Ink,
+                                    fontWeight = FontWeight.Medium, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis)
+                                Text(if (d.uri != null) "Downloaded - plays offline"
+                                    else "Downloading...", color = Muted, fontSize = 12.sp,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            if (d.uri != null) Icon(Icons.Default.DownloadDone,
+                                "Downloaded", tint = Accent)
+                            IconButton(onClick = {
+                                    removeDownload(libCtx, d)
+                                    downloads = downloads.filter { it.fileName != d.fileName } },
+                                modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Default.Delete, "Delete download", tint = Muted) } } } } } }
         item { SectionTitle("Saved Albums") }
         if (savedAlbums.isEmpty()) item {
             Text("Save an album from Search (Albums filter) and it will " +
@@ -2338,6 +2511,9 @@ private data class HomeClaimed(
         }
         item { Spacer(Modifier.height(24.dp)) }
     }
+    if (showSettings) SettingsDialog(player, themeMode, onThemeMode,
+        onAuth = { showSettings = false; onAuth() },
+        onSignOut = { showSettings = false; onSignOut() }) { showSettings = false }
     selected?.let { pl -> AlertDialog(onDismissRequest={selected=null},title={Text(pl.name)},
         text={ if(pl.tracks.isEmpty()) Text("No songs yet. Add songs from the player.") else LazyColumn(Modifier.heightIn(max=360.dp)){ itemsIndexed(pl.tracks, key={i,tr->tr.id+"#"+i}){ i,tr ->
             fun updateTracks(nt: List<Track>) { val upd = pl.copy(tracks=nt); selected = upd
@@ -2430,7 +2606,7 @@ private data class HomeClaimed(
                 Text(player.error ?: t.artist, color = Color.White.copy(alpha = .65f), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
             }
             val isLiked = liked.any { it.id == t.id }
-            IconButton(onClick = { onLike(t) }) {
+            IconButton(onClick = { onLike(t) }, modifier = Modifier.size(44.dp)) {
                 Icon(if (isLiked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                     if (isLiked) "Remove from liked songs" else "Add to liked songs",
                     tint = if (isLiked) Color(0xFFFF6B81) else Color.White) }
@@ -2442,7 +2618,7 @@ private data class HomeClaimed(
                 if (player.loading) CircularProgressIndicator(Modifier.size(22.dp), color = Cobalt)
                 else Icon(if (player.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
                     null, tint = Color(0xFF171817), modifier = Modifier.size(26.dp)) }
-            IconButton(onClick = { player.next() }) { Icon(Icons.Default.SkipNext, "Next", tint = Color.White) }
+            IconButton(onClick = { player.next() }, modifier = Modifier.size(44.dp)) { Icon(Icons.Default.SkipNext, "Next", tint = Color.White) }
         }
         val dur = if (player.duration>0) player.duration else t.duration*1000L
         Spacer(Modifier.height(8.dp))
@@ -2495,38 +2671,7 @@ private data class HomeClaimed(
             }
             if (showLyrics) {
                 LyricsView(t, player.position, player.playing, player.loading,
-                    Modifier.weight(1f), lyricsStyle, lyricsOffsetMs) { player.seek(it) }
-                // Lyrics finishing controls: animation style + sync nudge.
-                // (These preferences existed but nothing could change them.)
-                Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center) {
-                    AssistChip(onClick = {
-                        lyricsStyle = when (lyricsStyle) {
-                            "Sweep" -> "Glow"; "Glow" -> "Plain"; else -> "Sweep" }
-                        playerCtx.getSharedPreferences("vibeify", 0).edit()
-                            .putString("lyricsStyle", lyricsStyle).apply() },
-                        label = { Text("Style: $lyricsStyle") },
-                        leadingIcon = { Icon(Icons.Default.AutoAwesome, null,
-                            Modifier.size(16.dp)) })
-                    Spacer(Modifier.width(10.dp))
-                    AssistChip(onClick = {
-                        lyricsOffsetMs = (lyricsOffsetMs - 250L).coerceAtLeast(-3000L)
-                        playerCtx.getSharedPreferences("vibeify", 0).edit()
-                            .putInt("lyricsOffsetMs", lyricsOffsetMs.toInt()).apply() },
-                        label = { Text("Sync -0.25s") })
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (lyricsOffsetMs == 0L) "0s"
-                        else "%+.2fs".format(lyricsOffsetMs / 1000f),
-                        color = Color.White.copy(alpha = .75f), fontSize = 12.sp)
-                    Spacer(Modifier.width(6.dp))
-                    AssistChip(onClick = {
-                        lyricsOffsetMs = (lyricsOffsetMs + 250L).coerceAtMost(3000L)
-                        playerCtx.getSharedPreferences("vibeify", 0).edit()
-                            .putInt("lyricsOffsetMs", lyricsOffsetMs.toInt()).apply() },
-                        label = { Text("Sync +0.25s") })
-                }
-                Spacer(Modifier.height(6.dp))
+                    Modifier.weight(1f), "Sweep", 0L) { player.seek(it) }
             } else {
                 // Small/short screens: artwork is capped to the space
                 // actually available (reserving room for title/artist) and
@@ -2583,12 +2728,12 @@ private data class HomeClaimed(
                 Text(fmt(player.position), color = Color(0xFFB8BDB8), fontSize = 12.sp); Spacer(Modifier.weight(1f))
                 Text(fmt(dur), color = Color(0xFFB8BDB8), fontSize = 12.sp)
             }
-            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceEvenly,
+            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { player.shuffle = !player.shuffle }) {
                     Icon(Icons.Default.Shuffle, if (player.shuffle) "Shuffle on" else "Shuffle off",
                         tint = if (player.shuffle) Accent else Color.White) }
-                IconButton(onClick = { player.prev() }, modifier = Modifier.size(56.dp)) { Icon(Icons.Default.SkipPrevious, "Previous", tint = Color.White, modifier = Modifier.size(40.dp)) }
+                IconButton(onClick = { player.prev() }, modifier = Modifier.size(52.dp)) { Icon(Icons.Default.SkipPrevious, "Previous", tint = Color.White, modifier = Modifier.size(40.dp)) }
                 Box(Modifier.size(72.dp).clip(CircleShape).background(Color.White)
                     .semantics { role = Role.Button
                         contentDescription = if (player.playing) "Pause" else "Play" }
@@ -2597,7 +2742,7 @@ private data class HomeClaimed(
                     if (player.loading) CircularProgressIndicator(color = Cobalt)
                     else Icon(if (player.playing) Icons.Default.Pause else Icons.Default.PlayArrow, null, tint = Color(0xFF171817), modifier = Modifier.size(40.dp))
                 }
-                IconButton(onClick = { player.next() }, modifier = Modifier.size(56.dp)) { Icon(Icons.Default.SkipNext, "Next", tint = Color.White, modifier = Modifier.size(40.dp)) }
+                IconButton(onClick = { player.next() }, modifier = Modifier.size(52.dp)) { Icon(Icons.Default.SkipNext, "Next", tint = Color.White, modifier = Modifier.size(40.dp)) }
                 IconButton(onClick = { player.repeat = (player.repeat + 1) % 3 }) {
                     Icon(if (player.repeat == 2) Icons.Default.RepeatOne else Icons.Default.Repeat,
                         when (player.repeat) { 2 -> "Repeat one song"; 1 -> "Repeat all songs"; else -> "Repeat off" },
@@ -2614,7 +2759,7 @@ private data class HomeClaimed(
                 val isLiked = liked.any { it.id == t.id }
                 @Composable fun SongAction(icon: androidx.compose.ui.graphics.vector.ImageVector,
                     label: String, tint: Color = Color.White, onClick: () -> Unit) {
-                    Column(Modifier.width(72.dp).clip(RoundedCornerShape(16.dp))
+                    Column(Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
                         .semantics(mergeDescendants = true) { role = Role.Button
                             contentDescription = label }
                         .clickable { onClick() }.padding(vertical = 6.dp),
@@ -3017,6 +3162,189 @@ private data class HomeClaimed(
     }
 }
 
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable fun SettingsDialog(player: PlayerState, themeMode: String,
+    onThemeMode: (String) -> Unit, onAuth: () -> Unit,
+    onSignOut: () -> Unit, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var cacheMb by remember { mutableStateOf<Long?>(null) }
+    var updateMsg by remember { mutableStateOf<String?>(null) }
+    var checking by remember { mutableStateOf(false) }
+    var newVersion by remember { mutableStateOf<VersionInfo?>(null) }
+    fun cacheSize(): Long = try {
+        ctx.cacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    } catch (e: Throwable) { 0L }
+    LaunchedEffect(Unit) {
+        cacheMb = withContext(Dispatchers.IO) { cacheSize() / (1024 * 1024) } }
+    val notifGranted = android.os.Build.VERSION.SDK_INT < 33 ||
+        ContextCompat.checkSelfPermission(ctx,
+            android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    @Composable fun Section(title: String) {
+        Text(title.uppercase(), color = Muted, fontSize = 11.sp,
+            fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp,
+            modifier = Modifier.padding(top = 22.dp, bottom = 8.dp)) }
+    @Composable fun RowCard(icon: androidx.compose.ui.graphics.vector.ImageVector,
+        title: String, subtitle: String, trailing: @Composable () -> Unit = {}) {
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                .background(Bg).padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(40.dp).clip(RoundedCornerShape(12.dp))
+                    .background(Cobalt.copy(alpha = .18f)),
+                contentAlignment = Alignment.Center) {
+                Icon(icon, null, tint = Accent, modifier = Modifier.size(20.dp)) }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, color = Ink, fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, color = Muted, fontSize = 12.sp, lineHeight = 16.sp) }
+            Spacer(Modifier.width(8.dp)); trailing() }
+        Spacer(Modifier.height(8.dp)) }
+    ModalBottomSheet(onDismissRequest = onClose, containerColor = Card) {
+        Column(Modifier.padding(horizontal = 20.dp)
+                .heightIn(max = 640.dp).verticalScroll(rememberScrollState())) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Settings", color = Ink, fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp)
+                    Text("Make VIBEIFY yours.", color = Muted, fontSize = 13.sp) }
+                IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
+                    Icon(Icons.Default.Close, "Close settings", tint = Muted) } }
+            Section("Account")
+            val u = Cloud.user
+            RowCard(Icons.Default.Person,
+                u?.displayName?.ifBlank { null } ?: u?.email
+                    ?: Cloud.cachedName ?: Cloud.cachedEmail ?: "Guest listener",
+                if (u != null) "Cloud sync on" else "Log in to sync your library") {
+                if (u == null) Button(onClick = onAuth, shape = CircleShape,
+                    modifier = Modifier.height(42.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) {
+                    Text("Log in", fontWeight = FontWeight.Bold) }
+                else TextButton(onClick = onSignOut) {
+                    Text("Sign out", color = Muted, fontWeight = FontWeight.SemiBold) } }
+            Section("Playback")
+            RowCard(Icons.Default.HighQuality, "Audio quality",
+                "HD - every song plays in the best available quality.") {}
+            RowCard(Icons.Default.DataSaverOn, "Data saver",
+                "Less preload and a smaller cache. HD stream stays the same.") {
+                Switch(player.dataSaver, { player.updateDataSaver(it) }) }
+            RowCard(Icons.Default.QueueMusic, "Smart queue",
+                "Similar songs keep playing when the queue ends.") {
+                Switch(player.autoplaySimilar,
+                    { player.updateAutoplaySimilar(it) }) }
+            Section("Appearance")
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                listOf("Dark", "Light", "System").forEach { mode ->
+                    FilterChip(selected = themeMode == mode,
+                        onClick = { onThemeMode(mode) },
+                        label = { Text(mode, fontWeight = FontWeight.SemiBold) },
+                        modifier = Modifier.padding(end = 8.dp), shape = CircleShape,
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = Bg, labelColor = Ink,
+                            selectedContainerColor = Ink, selectedLabelColor = Bg),
+                        border = null) } }
+            Section("Notifications")
+            RowCard(Icons.Default.Notifications, "Playback notifications",
+                if (notifGranted) "On - controls stay in your notification shade."
+                else "Off - turn on for lock-screen playback controls.") {
+                TextButton(onClick = {
+                    try { ctx.startActivity(Intent(
+                        android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,
+                            ctx.packageName)) } catch (e: Exception) { } }) {
+                    Text("Open", color = Accent, fontWeight = FontWeight.Bold) } }
+            Section("Storage")
+            RowCard(Icons.Default.Storage, "Cache",
+                if (cacheMb == null) "Calculating..."
+                else "$cacheMb MB of songs and artwork on this phone.") {
+                TextButton(onClick = { scope.launch {
+                    withContext(Dispatchers.IO) {
+                        try { ctx.cacheDir.listFiles()?.forEach {
+                            it.deleteRecursively() } } catch (e: Throwable) { }
+                        try { Coil.imageLoader(ctx).memoryCache?.clear() }
+                        catch (e: Throwable) { } }
+                    cacheMb = withContext(Dispatchers.IO) {
+                        cacheSize() / (1024 * 1024) }
+                    Toast.makeText(ctx, "Cache cleared",
+                        Toast.LENGTH_SHORT).show() } }) {
+                    Text("Clear", color = Accent, fontWeight = FontWeight.Bold) } }
+            Section("Privacy")
+            RowCard(Icons.Default.PrivacyTip, "Privacy Policy", "How VIBEIFY handles your data.") {
+                TextButton(onClick={ try{ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://vibeify.github.io/privacy/")))}catch(e:Exception){} }){ Text("Open",color=Accent,fontWeight=FontWeight.Bold) } }
+            RowCard(Icons.Default.Description, "Terms", "Terms of using VIBEIFY.") {
+                TextButton(onClick={ try{ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://vibeify.github.io/terms/")))}catch(e:Exception){} }){ Text("Open",color=Accent,fontWeight=FontWeight.Bold) } }
+            Section("About")
+            RowCard(Icons.Default.Info, "VIBEIFY",
+                "Version ${BuildConfig.VERSION_NAME} - Feel the music.") {}
+            RowCard(Icons.Default.SystemUpdate, "App update",
+                updateMsg ?: "Check for a newer version of VIBEIFY.") {
+                if (newVersion != null) Button(
+                    onClick = { downloadApk(ctx, newVersion?.apkUrl.orEmpty()) },
+                    shape = CircleShape, modifier = Modifier.height(42.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Cobalt)) {
+                    Text("Download", fontWeight = FontWeight.Bold) }
+                else TextButton(enabled = !checking, onClick = {
+                    checking = true; updateMsg = "Checking..."
+                    scope.launch {
+                        try {
+                            val v = withContext(Dispatchers.IO) {
+                                Api.version.get(System.currentTimeMillis()).safe() }
+                            if ((v.versionCode ?: 0) > BuildConfig.VERSION_CODE) {
+                                newVersion = v
+                                updateMsg = "Version ${v.versionName} is available."
+                            } else updateMsg = "You are up to date."
+                        } catch (e: Throwable) {
+                            updateMsg = "Could not check. Check your internet." }
+                        checking = false } }) {
+                    Text(if (checking) "Checking" else "Check",
+                        color = Accent, fontWeight = FontWeight.Bold) } }
+            Spacer(Modifier.height(28.dp))
+        }
+    }
+}
+
+@Composable fun OnboardingDialog(scope: String, onDone: () -> Unit) {
+    val ctx = LocalContext.current
+    var genres by remember { mutableStateOf(setOf<String>()) }
+    var languages by remember { mutableStateOf(setOf<String>()) }
+    var artists by remember { mutableStateOf(setOf<String>()) }
+    fun finish(save: Boolean) {
+        if (save) {
+            val prefs = ctx.getSharedPreferences("vibeify", 0)
+            val hist = (genres + languages).map { "$it songs" }
+            prefs.edit().putString("searchHistory:$scope", hist.joinToString("\n"))
+                .putString("followedArtists:$scope", artists.joinToString("\n")).apply()
+        }
+        ctx.getSharedPreferences("vibeify",0).edit().putBoolean("onboardingDone",true).apply()
+        onDone()
+    }
+    AlertDialog(onDismissRequest = { finish(false) },
+        title = { Text("Welcome to VIBEIFY") },
+        text = { Column(Modifier.heightIn(max=520.dp).verticalScroll(rememberScrollState())) {
+            Text("MUSIC HAS A NEW FEELING", color=Muted, fontSize=12.sp, fontWeight=FontWeight.Bold)
+            Spacer(Modifier.height(8.dp))
+            Text("Pick what you love. Your mixes start personal from day one.", color=Muted)
+            listOf("Genres" to listOf("Bollywood","Punjabi","Romantic","Hip-Hop","Pop","Indie","Rock","Classical"),
+                   "Languages" to listOf("Hindi","Punjabi","English","Bhojpuri","Tamil","Telugu"),
+                   "Artists" to listOf("Arijit Singh","Shreya Ghoshal","Diljit Dosanjh","AP Dhillon","Taylor Swift","Ed Sheeran")).forEach { (title, options) ->
+                Spacer(Modifier.height(16.dp)); Text(title, fontWeight=FontWeight.Bold, color=Ink)
+                Spacer(Modifier.height(8.dp))
+                options.chunked(3).forEach { row -> Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    row.forEach { opt ->
+                        val sel = when(title){"Genres"->opt in genres;"Languages"->opt in languages;else->opt in artists}
+                        FilterChip(selected=sel, onClick={
+                            when(title){"Genres"->genres=if(sel)genres-opt else genres+opt
+                            "Languages"->languages=if(sel)languages-opt else languages+opt
+                            else->artists=if(sel)artists-opt else artists+opt} },
+                            label={Text(opt)}, modifier=Modifier.padding(end=8.dp), shape=CircleShape) } } }
+            }
+        } },
+        confirmButton = { Button(onClick={finish(true)}, colors=ButtonDefaults.buttonColors(containerColor=Cobalt)){ Text("Start listening") } },
+        dismissButton = { TextButton(onClick={finish(false)}){ Text("Skip") } })
+}
+
 @Composable fun AuthDialog(onClose: () -> Unit) {
     val ctx = LocalContext.current
     var email by remember { mutableStateOf("") }
@@ -3063,6 +3391,8 @@ private data class HomeClaimed(
                 Spacer(Modifier.height(22.dp))
                 // Google first: one tap, account created automatically.
                 Button(enabled = !busy, shape = CircleShape,
+                    border = BorderStroke(1.dp, Muted.copy(alpha = 0.25f)),
+                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 2.dp),
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color.White,
@@ -3119,8 +3449,15 @@ private data class HomeClaimed(
                                 if (showPass) "Hide password" else "Show password",
                                 tint = Muted) } })
                 error?.let {
-                    Spacer(Modifier.height(12.dp))
-                    Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+                    Spacer(Modifier.height(14.dp))
+                    Surface(shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp,
+                            MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()) {
+                        Text(it, color = MaterialTheme.colorScheme.error,
+                            fontSize = 13.sp, lineHeight = 18.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) } }
                 Spacer(Modifier.height(18.dp))
                 Button(enabled = !busy && email.isNotBlank() && pass.length >= 6,
                     shape = CircleShape,
@@ -3139,7 +3476,7 @@ private data class HomeClaimed(
                     Text(if (signUp) "Create account" else "Log in",
                         fontWeight = FontWeight.Bold, fontSize = 15.sp) }
                 Spacer(Modifier.height(6.dp))
-                Row(Modifier.fillMaxWidth(),
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { signUp = !signUp; error = null }) {
