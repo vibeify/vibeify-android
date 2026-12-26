@@ -187,10 +187,7 @@ object Recommend {
     private val FRESH_TITLE = Regex("\\b(202[56]|new song|latest)\\b", RegexOption.IGNORE_CASE)
     private val NON_KEY = Regex("[^a-z0-9]+")
     private val CREDIT_SPLIT = Regex(",|&|\\bfeat\\.?\\b|\\bft\\.?\\b", RegexOption.IGNORE_CASE)
-    private val BRACKETED = Regex("\\(.*?\\)|\\[.*?\\]")
-    private val FEAT_TAIL = Regex("\\b(feat\\.?|ft|featuring)\\b.*$", RegexOption.IGNORE_CASE)
     private val NON_WORD = Regex("[^\\p{L}\\p{N}]+")
-    private val YEAR = Regex("\\b(19|20)\\d{2}\\b")
 
     // ------------------------------------------------------------ basics ---
 
@@ -207,14 +204,7 @@ object Recommend {
 
     /** Normalised title for dedupe; keeps Unicode letters so Hindi
      *  titles do not collapse to empty and slip past every dedupe. */
-    fun normTitle(title: String): String {
-        var s = title.lowercase()
-        s = BRACKETED.replace(s, " ")
-        s = FEAT_TAIL.replace(s, " ")
-        s = NON_WORD.replace(s, " ")
-        s = YEAR.replace(s, " ")
-        return s.split(' ').filter { it.isNotEmpty() }.joinToString(" ")
-    }
+    fun normTitle(title: String): String = SongDedupe.normTitle(title)
 
     private fun detectLanguage(t: Track): Lang {
         when (CLUSTER_OF[leadKey(t)]?.first) {
@@ -246,12 +236,14 @@ object Recommend {
         val languages: Map<Lang, Double>,
         val moods: Map<Mood, Double>,
         val likedIds: Set<String>,
-        val likedTitles: Set<String>,
+        /** Actual liked / not-interested / recent tracks: exclusion uses
+         *  the same-song test, so a different artist's song with the
+         *  same title is never hidden by a title-only match. */
+        val likedTracks: List<Track>,
         val playlistTitles: Set<String>,
-        val recentPosById: Map<String, Int>,
-        val recentPosByTitle: Map<String, Int>,
+        val recentTracks: List<Track>,
         val notInterestedIds: Set<String>,
-        val notInterestedTitles: Set<String>,
+        val notInterestedTracks: List<Track>,
         /** Decayed, deduped, per-track capped signal sum by track id. */
         val trackSignal: Map<String, Double>,
         /** Same, aggregated to lead-artist key (capped). */
@@ -422,17 +414,16 @@ object Recommend {
             languages = languages,
             moods = moods,
             likedIds = liked.map { it.id }.toSet(),
-            likedTitles = liked.map { normTitle(it.title) }.toSet(),
+            likedTracks = liked.take(300),
             playlistTitles = playlists.take(30)
                 .flatMap { p -> p.tracks.take(60).map { normTitle(it.title) } }.toSet(),
-            recentPosById = recent.mapIndexed { i, t -> t.id to i }.toMap(),
-            recentPosByTitle = recent.mapIndexed { i, t -> normTitle(t.title) to i }.toMap(),
+            recentTracks = recent.take(50),
             notInterestedIds = signals.filter {
                 it.first.type == SignalType.NOT_INTERESTED }
                 .map { it.first.track.id }.toSet(),
-            notInterestedTitles = signals.filter {
+            notInterestedTracks = signals.filter {
                 it.first.type == SignalType.NOT_INTERESTED }
-                .map { normTitle(it.first.track.title) }.toSet(),
+                .map { it.first.track }, 
             trackSignal = cappedSignal,
             artistSignal = artistSignalRaw.mapValues {
                 it.value.coerceIn(-20.0, 20.0) },
@@ -509,32 +500,43 @@ object Recommend {
     )
 
     private fun candidatesOf(sections: Map<String, List<Track>>): List<Candidate> {
-        val byId = LinkedHashMap<String, Candidate>()
+        val out = ArrayList<Candidate>()
+        // Bucket by title token so same-song lookup is not O(n^2)
+        // over ~900 section tracks.
+        val buckets = HashMap<String, MutableList<Int>>()
+        fun bucketKeys(t: Track): List<String> =
+            SongDedupe.normTitle(t.title).split(' ').filter { it.isNotEmpty() }
+                .flatMap { if (it.length >= 5) listOf(it, "#" + it.take(4)) else listOf(it) }
         for ((title, tracks) in sections) {
-            val seenInSection = HashSet<String>()
+            val seenInSection = HashSet<Int>()
             tracks.forEachIndexed { pos, t ->
                 if (t.id.isBlank() || t.title.isBlank()) return@forEachIndexed
-                val existing = byId[t.id]
-                if (existing == null) {
-                    byId[t.id] = Candidate(t, pos, 1,
+                val cand = HashSet<Int>()
+                for (k in bucketKeys(t)) buckets[k]?.let { cand.addAll(it) }
+                val at = cand.firstOrNull {
+                    SongDedupe.sameSong(out[it].track, t) } ?: -1
+                if (at < 0) {
+                    out.add(Candidate(t, pos, 1,
                         title.contains("Trending", true) || title.contains("Popular", true),
-                        title.contains("New", true))
+                        title.contains("New", true)))
+                    seenInSection.add(out.size - 1)
+                    for (k in bucketKeys(t))
+                        buckets.getOrPut(k) { mutableListOf() }.add(out.size - 1)
                 } else {
-                    if (seenInSection.add(t.id)) existing.pools++
+                    val existing = out[at]
+                    if (seenInSection.add(at)) existing.pools++
                     existing.bestPos = min(existing.bestPos, pos)
                     existing.trending = existing.trending ||
                         title.contains("Trending", true) || title.contains("Popular", true)
                     existing.freshSection = existing.freshSection ||
                         title.contains("New", true)
-                    // Keep the fuller-length / artwork-bearing copy.
                     if ((t.duration >= 100 && existing.track.duration < 100) ||
                         (existing.track.art.isBlank() && t.art.isNotBlank()))
                         existing.track = t
                 }
-                seenInSection.add(t.id)
             }
         }
-        return byId.values.toList()
+        return out
     }
 
     private fun daypartMoods(hourOfDay: Int): Set<Mood> = when {
@@ -578,9 +580,10 @@ object Recommend {
             if (titleKey.isEmpty()) continue
             // Already liked: never recommend it back. Not interested:
             // excluded outright (PDF -10 plus hard exclusion).
-            if (t.id in profile.likedIds || titleKey in profile.likedTitles) continue
+            if (t.id in profile.likedIds ||
+                profile.likedTracks.any { SongDedupe.sameSong(it, t) }) continue
             if (t.id in profile.notInterestedIds ||
-                titleKey in profile.notInterestedTitles) continue
+                profile.notInterestedTracks.any { SongDedupe.sameSong(it, t) }) continue
 
             val credits = creditsOf(t)
             val lead = leadKey(t)
@@ -651,8 +654,9 @@ object Recommend {
             // recency position is the repeat proxy (heard just now =
             // strongest penalty, fading down the list). Recorded
             // replay/complete signals above carry the positive side.
-            val recentPos = profile.recentPosById[t.id]
-                ?: profile.recentPosByTitle[titleKey]
+            val recentPos = profile.recentTracks.indexOfFirst {
+                it.id == t.id || SongDedupe.sameSong(it, t) }
+                .takeIf { it >= 0 }
             if (recentPos != null) behaviourRaw -= 0.3 * 0.85.pow(recentPos)
             // Already saved in a playlist: known, not a discovery.
             val known = titleKey in profile.playlistTitles || recentPos != null
@@ -721,7 +725,7 @@ object Recommend {
      *  dedupe, then no back-to-back same lead artist. */
     private fun selectDiverse(
         scored: List<Scored>, count: Int, exploreRatio: Double,
-        usedTitles: MutableSet<String>,
+        usedTracks: MutableList<Track>,
         scoreOf: (Scored) -> Double = { it.score },
     ): List<Scored> {
         val sorted = scored.sortedByDescending(scoreOf)
@@ -731,9 +735,10 @@ object Recommend {
         var explorePicked = 0
 
         fun tryPick(r: Scored, respectMix: Boolean, respectCap: Boolean): Boolean {
-            val titleKey = normTitle(r.track.title)
-            if (titleKey in usedTitles) return false
-            if (picked.any { it.track.id == r.track.id }) return false
+            // Same-song against every earlier row, not title-only: a
+            // different artist's same-title song may still appear.
+            if (usedTracks.any { SongDedupe.sameSong(it, r.track) }) return false
+            if (picked.any { SongDedupe.sameSong(it.track, r.track) }) return false
             val lead = leadKey(r.track)
             if (respectCap && (perArtist[lead] ?: 0) >= 2) return false
             if (respectMix) {
@@ -742,7 +747,7 @@ object Recommend {
                     return false
             }
             picked.add(r)
-            usedTitles.add(titleKey)
+            usedTracks.add(r.track)
             perArtist[lead] = (perArtist[lead] ?: 0) + 1
             if (r.explore) explorePicked++
             return true
@@ -822,14 +827,14 @@ object Recommend {
             searchHistory, decayed)
         val co = buildCoOccurrence(liked, recent, playlists)
         val scored = scoreAll(candidatesOf(sections), profile, co, hourOfDay)
-        val usedTitles = HashSet<String>()
+        val usedTracks = ArrayList<Track>()
         // Made For You leans taste (80/20); a guest gets no such row.
         val madeForYou = if (profile.hasHistory)
-            selectDiverse(scored, count, exploreRatio = 0.2, usedTitles)
+            selectDiverse(scored, count, exploreRatio = 0.2, usedTracks)
         else emptyList()
         // Recommended is the broader 70/30 row and never repeats a
         // Made For You title; cold start it is the popularity lanes.
-        val recommended = selectDiverse(scored, count, exploreRatio = 0.3, usedTitles)
+        val recommended = selectDiverse(scored, count, exploreRatio = 0.3, usedTracks)
         if (!profile.hasHistory)
             return HomeRows(madeForYou, recommended, personalized = false)
 
@@ -838,10 +843,10 @@ object Recommend {
         // candidate pool never produces a fake-looking row.
         // A discarded thin row must not consume titles from later rows.
         fun row(build: () -> List<Scored>): List<Scored> {
-            val before = HashSet(usedTitles)
+            val before = ArrayList(usedTracks)
             val picks = build()
             if (picks.size >= 4) return picks
-            usedTitles.clear(); usedTitles.addAll(before)
+            usedTracks.clear(); usedTracks.addAll(before)
             return emptyList()
         }
         val day = nowMillis / (24L * 3600 * 1000)
@@ -852,7 +857,7 @@ object Recommend {
         val seed = recent.firstOrNull() ?: liked.firstOrNull()
         var because: List<Scored> = emptyList()
         if (seed != null) {
-            usedTitles.add(normTitle(seed.title))
+            usedTracks.add(seed)
             val seedLead = leadKey(seed)
             val seedCluster = CLUSTER_OF[seedLead]?.first
             val near = scored.filter { r ->
@@ -861,18 +866,18 @@ object Recommend {
                     (seedCluster != null && CLUSTER_OF[lead]?.first == seedCluster)
             }
             because = row { selectDiverse(near, 10, exploreRatio = 0.3,
-                usedTitles) { r ->
+                usedTracks) { r ->
                 r.score + if (leadKey(r.track) == seedLead) 12.0 else 0.0 } }
         }
         // Discover Weekly: discovery-heavy (30/70), stable for a week.
         val discoverWeekly = row { selectDiverse(scored, 10,
-            exploreRatio = 0.7, usedTitles) { r ->
+            exploreRatio = 0.7, usedTracks) { r ->
             r.score + 25.0 * r.discoveryRaw +
                 6.0 * periodJitter(r.track.id, week) } }
         // Daily Mix: taste-leaning with the daypart behaviour already
         // in the score, stable for a day.
         val dailyMix = row { selectDiverse(scored, 10,
-            exploreRatio = 0.3, usedTitles) { r ->
+            exploreRatio = 0.3, usedTracks) { r ->
             r.score + 8.0 * periodJitter(r.track.id, day) } }
         // Hidden Gems: low popularity, real discovery value. Filtered
         // first so the row can never fill up with chart tracks.
@@ -880,7 +885,7 @@ object Recommend {
             it.popularityRaw <= 0.5 && it.discoveryRaw >= 0.25 }
         val hiddenGems = if (gems.size < 4) emptyList()
             else row { selectDiverse(gems, 10, exploreRatio = 0.8,
-                usedTitles) { r ->
+                usedTracks) { r ->
                 r.score + 30.0 * r.discoveryRaw - 20.0 * r.popularityRaw } }
 
         // Heavy Rotation: the user's own songs by decayed complete /
@@ -904,7 +909,7 @@ object Recommend {
             .filter { (id, _) -> id !in profile.notInterestedIds }
             .sortedByDescending { it.value }
             .mapNotNull { playTracks[it.key] }
-            .distinctBy { normTitle(it.title) }
+            .let { SongDedupe.dedupe(it) }
             .take(10)
             .let { if (it.size >= 3) it else emptyList() }
 

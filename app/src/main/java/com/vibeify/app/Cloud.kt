@@ -21,6 +21,7 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.google.firebase.database.*
 
 data class Playlist(val id: String = "", val name: String = "", val description: String = "",
@@ -72,7 +73,7 @@ object Cloud {
     fun clearSyncError() { syncError = null }
     /** True once Firebase is initialised (party code checks this). */
     val ready: Boolean get() = ::db.isInitialized
-    val isAdmin: Boolean get() = user?.email == "work06731@gmail.com" && user?.isEmailVerified == true
+    val isAdmin: Boolean get() = user?.email?.trim()?.lowercase() == "work06731@gmail.com" && user?.isEmailVerified == true
     val canDownload: Boolean get() = isAdmin || config.downloadForAll
 
     fun init(ctx: Context) {
@@ -223,12 +224,39 @@ object Cloud {
                 // Any other failure is reported, not masked by a second
                 // sign-in flow opening on top of the first.
                 finish("Google sign in could not finish. Please check your internet connection and try again.")
+            } catch (e: Throwable) {
+                // A stripped/missing Credential Manager class (Error) in a
+                // release build must report, never crash the login tap.
+                finish("Google sign in is not available on this device yet. Please log in with email.")
             }
         }
     }
     private fun friendly(e: Exception): String {
+        // Stable Firebase error codes first; raw exception text is
+        // technical English that reads amateur and can leak internals,
+        // so it is never shown to the user.
+        val code = (e as? com.google.firebase.auth.FirebaseAuthException)
+            ?.errorCode.orEmpty()
         val m = e.message.orEmpty()
         return when {
+            code == "ERROR_NETWORK_REQUEST_FAILED" ->
+                "No internet connection. Please check and try again."
+            code == "ERROR_WRONG_PASSWORD" || code == "ERROR_INVALID_CREDENTIAL" ->
+                "Incorrect email or password."
+            code == "ERROR_USER_NOT_FOUND" ->
+                "No account was found for this email. Please create an account first."
+            code == "ERROR_EMAIL_ALREADY_IN_USE" ->
+                "This email already has an account. Please log in instead."
+            code == "ERROR_WEAK_PASSWORD" ->
+                "Please choose a stronger password (at least 6 characters)."
+            code == "ERROR_INVALID_EMAIL" -> "Please enter a valid email address."
+            code == "ERROR_TOO_MANY_REQUESTS" ->
+                "Too many attempts. Please wait a little and try again."
+            code == "ERROR_USER_DISABLED" ->
+                "This account has been disabled. Please contact support."
+            code == "ERROR_OPERATION_NOT_ALLOWED" ->
+                "This sign-in method is not available yet. Please try another way."
+            code.isNotBlank() -> "Sign in failed. Please try again."
             m.contains("network", true) -> "No internet connection. Please check and try again."
             m.contains("password is invalid", true) || m.contains("wrong-password", true) ->
                 "Incorrect email or password."
@@ -243,7 +271,6 @@ object Cloud {
                 "Too many attempts. Please wait a little and try again."
             m.contains("developer", true) || m.contains("operation is not allowed", true) ->
                 "Google sign in is not available on this device yet. Please log in with email."
-            m.isNotBlank() -> m
             else -> "Sign in failed. Please try again."
         }
     }
@@ -259,7 +286,8 @@ object Cloud {
     fun signOut() { cacheProfile(null); if (::auth.isInitialized) auth.signOut() }
 
     private fun trackMap(t: Track) = mapOf("id" to t.id, "title" to t.title, "artist" to t.artist,
-        "duration" to t.duration, "artwork" to t.art, "albumArtwork" to (t.albumArtworkURL ?: ""))
+        "duration" to t.duration, "artwork" to t.art, "albumArtwork" to (t.albumArtworkURL ?: ""),
+        "preview" to (t.previewUrl ?: ""))
     // Cloud data is untrusted input (another client, a bad write): bound
     // every field and list so it can never bloat memory or break the UI.
     private fun parseTrack(m: Map<*, *>): Track? {
@@ -268,14 +296,18 @@ object Cloud {
             (m["title"] as? String)?.take(300)?.ifBlank { "Unknown song" } ?: "Unknown song",
             (m["artist"] as? String)?.take(300)?.ifBlank { "Unknown artist" } ?: "Unknown artist",
             ((m["duration"] as? Number)?.toInt() ?: 0).coerceIn(0, 86_400),
-            ((m["artwork"] as? String) ?: (m["artworkURL"] as? String))?.take(2048),
-            (m["albumArtwork"] as? String)?.take(2048))
+            ((m["artwork"] as? String) ?: (m["artworkURL"] as? String))
+                ?.take(2048)?.takeIf { it.startsWith("https://") },
+            (m["albumArtwork"] as? String)?.take(2048)
+                ?.takeIf { it.startsWith("https://") }, null,
+            (m["preview"] as? String)?.take(2048)
+                ?.takeIf { it.startsWith("https://") })
     }
     private fun parseTracks(v: Any?): List<Track> = when (v) {
         is List<*> -> v.mapNotNull { (it as? Map<*, *>)?.let { m -> parseTrack(m) } }
         is Map<*, *> -> v.values.mapNotNull { (it as? Map<*, *>)?.let { m -> parseTrack(m) } }
         else -> emptyList()
-    }.take(1000)
+    }.let { SongDedupe.dedupe(it) }.take(1000)
 
     // ---- Library sync, isolated per account ----
     // A section (liked / playlists / recent) is "dirty" for an account when
@@ -312,12 +344,17 @@ object Cloud {
             p.edit().putLong(modKey(uid, section), next).apply(); next
         }
         if (!::db.isInitialized || user?.uid != uid || pullDoneUid != uid) return // deferred
+        // Payload building for a big library (100 playlists x 500 songs)
+        // is real work; it runs off the main thread so liking a song or
+        // starting a track never janks the UI. Firebase listeners still
+        // deliver on the main thread.
+        CoroutineScope(Dispatchers.IO).launch {
         val values = mutableMapOf<String, Any>()
-        if ("liked" in changed) values["liked"] = liked.map { trackMap(it) }
-        if ("recent" in changed) values["recent"] = recent.map { trackMap(it) }
-        if ("playlists" in changed) values["playlists"] = playlists.map { pl ->
+        if ("liked" in changed) values["liked"] = liked.take(1000).map { trackMap(it) }
+        if ("recent" in changed) values["recent"] = recent.take(50).map { trackMap(it) }
+        if ("playlists" in changed) values["playlists"] = playlists.take(100).map { pl ->
             mapOf("id" to pl.id, "name" to pl.name, "description" to pl.description,
-                "createdAt" to pl.createdAt, "tracks" to pl.tracks.map { trackMap(it) }) }
+                "createdAt" to pl.createdAt, "tracks" to pl.tracks.take(500).map { trackMap(it) }) }
         changed.forEach { values["meta/$it"] = now } // per-section, keep other meta
         try {
             db.getReference("users/$uid/library").updateChildren(values)
@@ -335,6 +372,7 @@ object Cloud {
         } catch (e: Exception) {
             syncError = "Your library could not sync. It is saved on this device and will sync when you are back online."
         }
+        }
     }
 
     /** First pull for [uid]. On success the account is marked pull-done
@@ -347,20 +385,30 @@ object Cloud {
         }
         db.getReference("users/$uid/library").get().addOnSuccessListener { s ->
             if (user?.uid != uid) return@addOnSuccessListener // account changed mid-pull
-            val liked = parseTracks(s.child("liked").value)
-            val recent = parseTracks(s.child("recent").value)
+            // Parsing + deduping a full cloud library on the main thread
+            // froze the first screen after sign-in; parse on IO, then
+            // hand the finished lists back on Main.
+            val likedRaw = s.child("liked").value
+            val recentRaw = s.child("recent").value
             val raw = s.child("playlists").value
-            val list = when (raw) { is List<*> -> raw; is Map<*, *> -> raw.values.toList(); else -> emptyList<Any>() }
-            val playlists = list.mapNotNull { item ->
-                val m = item as? Map<*, *> ?: return@mapNotNull null
-                Playlist((m["id"] as? String)?.take(200) ?: "",
-                    (m["name"] as? String)?.take(80)?.ifBlank { "Playlist" } ?: "Playlist",
-                    (m["description"] as? String)?.take(500) ?: "",
-                    parseTracks(m["tracks"]).take(500),
-                    (m["createdAt"] as? Number)?.toLong() ?: 0L)
-            }.filter { it.id.isNotBlank() }.distinctBy { it.id }.take(100)
-            pullDoneUid = uid; syncError = null
-            try { done(liked, playlists, recent) } catch (e: Throwable) { }
+            CoroutineScope(Dispatchers.IO).launch {
+                val liked = parseTracks(likedRaw)
+                val recent = parseTracks(recentRaw)
+                val list = when (raw) { is List<*> -> raw; is Map<*, *> -> raw.values.toList(); else -> emptyList<Any>() }
+                val playlists = list.mapNotNull { item ->
+                    val m = item as? Map<*, *> ?: return@mapNotNull null
+                    Playlist((m["id"] as? String)?.take(200) ?: "",
+                        (m["name"] as? String)?.take(80)?.ifBlank { "Playlist" } ?: "Playlist",
+                        (m["description"] as? String)?.take(500) ?: "",
+                        parseTracks(m["tracks"]).take(500),
+                        (m["createdAt"] as? Number)?.toLong() ?: 0L)
+                }.filter { it.id.isNotBlank() }.distinctBy { it.id }.take(100)
+                withContext(Dispatchers.Main) {
+                    if (user?.uid != uid) return@withContext
+                    pullDoneUid = uid; syncError = null
+                    try { done(liked, playlists, recent) } catch (e: Throwable) { }
+                }
+            }
         }.addOnFailureListener {
             if (user?.uid == uid)
                 syncError = "Your library could not load from the cloud. Changes are saved on this device and will sync after it loads."

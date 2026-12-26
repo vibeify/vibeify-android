@@ -76,7 +76,8 @@ object Party {
 
     private fun trackMap(t: Track) = mapOf("id" to t.id, "title" to t.title,
         "artist" to t.artist, "duration" to t.duration, "artwork" to t.art,
-        "albumArtwork" to (t.albumArtworkURL ?: ""))
+        "albumArtwork" to (t.albumArtworkURL ?: ""),
+        "preview" to (t.previewUrl ?: ""))
 
     private fun itemMap(it: PartyItem) = mapOf("id" to it.id, "track" to trackMap(it.track),
         "addedBy" to it.addedBy, "addedById" to it.addedById,
@@ -92,7 +93,8 @@ object Party {
             (m["title"] as? String)?.take(300)?.ifBlank { "Unknown song" } ?: "Unknown song",
             (m["artist"] as? String)?.take(300)?.ifBlank { "Unknown artist" } ?: "Unknown artist",
             ((m["duration"] as? Number)?.toInt() ?: 0).coerceIn(0, 86_400),
-            art("artwork") ?: art("artworkURL") ?: art("art"), art("albumArtwork"))
+            art("artwork") ?: art("artworkURL") ?: art("art"), art("albumArtwork"),
+            null, art("preview"))
     }
 
     private fun applySnapshot(s: DataSnapshot, ctx: Context) {
@@ -119,8 +121,12 @@ object Party {
                 (m["addedBy"] as? String)?.take(40)?.ifBlank { "Guest" } ?: "Guest",
                 (m["addedById"] as? String)?.take(100) ?: "",
                 (m["addedAt"] as? Number)?.toLong() ?: 0L,
-                ((m["voters"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList())
-                    .distinct().take(200))
+                // RTDB can return a list as a sparse map; accept both.
+                (when (val v = m["voters"]) {
+                    is List<*> -> v.mapNotNull { it as? String }
+                    is Map<*, *> -> v.values.mapNotNull { it as? String }
+                    else -> emptyList()
+                }).distinct().take(200))
         }
         val np = s.child("nowPlaying")
         nowPlaying = parseTrack(np.child("track").value)
@@ -173,7 +179,7 @@ object Party {
         val seed = if (player.current != null)
             listOf(player.current!!) + player.queue.drop(player.index + 1)
         else player.queue
-        val seedItems = seed.distinctBy { it.id }.take(30).mapIndexed { i, t ->
+        val seedItems = seed.let { SongDedupe.dedupe(it) }.take(30).mapIndexed { i, t ->
             PartyItem(UUID.randomUUID().toString().replace("-", "").take(20), t,
                 host, me, System.currentTimeMillis() + i, emptyList())
         }
@@ -300,7 +306,7 @@ object Party {
 
     fun addTrack(ctx: Context, track: Track, name: String, player: PlayerState) {
         if (code == null) return
-        val existing = items.firstOrNull { it.track.id == track.id }
+        val existing = items.firstOrNull { SongDedupe.sameSong(it.track, track) }
         if (existing != null) { toggleVote(ctx, existing); return }
         if (items.size >= 100) { error = "The party queue is full."; return }
         val item = PartyItem(UUID.randomUUID().toString().replace("-", "").take(20),
@@ -320,6 +326,13 @@ object Party {
         items = items.map { if (it.id == item.id) next else it }
         writeItem(next)
     }
+
+    /** UI honesty: only show Remove where it will actually work, and
+     *  light the vote heart only for MY vote, not anyone's. */
+    fun canRemove(ctx: Context, item: PartyItem): Boolean =
+        role == "host" || item.addedById == myId(ctx)
+    fun hasVoted(ctx: Context, item: PartyItem): Boolean =
+        myId(ctx) in item.voters
 
     fun removeItem(ctx: Context, item: PartyItem) {
         if (role != "host" && item.addedById != myId(ctx)) return
@@ -454,12 +467,15 @@ object Party {
                                         fontSize = 12.sp, color = Muted)
                                 }
                                 TextButton(onClick = { Party.toggleVote(ctx, item) }) {
-                                    Icon(Icons.Default.Favorite, "Vote",
+                                    Icon(if (Party.hasVoted(ctx, item))
+                                            Icons.Default.Favorite
+                                        else Icons.Default.FavoriteBorder, "Vote",
                                         Modifier.size(16.dp),
-                                        tint = if (item.voters.isEmpty()) Muted else Accent)
+                                        tint = if (Party.hasVoted(ctx, item)) Accent else Muted)
                                     Text(" ${item.voters.size}", fontSize = 12.sp) }
-                                IconButton(onClick = { Party.removeItem(ctx, item) }) {
-                                    Icon(Icons.Default.Close, "Remove", tint = Muted) }
+                                if (Party.canRemove(ctx, item))
+                                    IconButton(onClick = { Party.removeItem(ctx, item) }) {
+                                        Icon(Icons.Default.Close, "Remove", tint = Muted) }
                             }
                         }
                     }

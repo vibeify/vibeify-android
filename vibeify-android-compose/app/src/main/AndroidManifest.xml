@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+    <!-- REQUIRED by ExoPlayer setWakeMode(C.WAKE_MODE_NETWORK) in PlaybackService:
+         without WAKE_LOCK (partial wake lock) + ACCESS_WIFI_STATE (Wi-Fi lock)
+         the player throws SecurityException the moment playback starts,
+         crashing the app on every song tap. Both are normal permissions,
+         granted automatically at install - no runtime prompt. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+    <!-- Playback controls notification (runtime permission on Android 13+) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- No storage/media permissions: the song/artwork cache lives in
+         cacheDir and downloads go through DownloadManager, neither of
+         which needs one. Asking for unused media access is a Play-policy
+         risk and scares users on first open. -->
+    <!-- allowBackup=false: the local library/history in SharedPreferences
+         is not copied into device backups; signed-in libraries restore
+         from cloud sync instead. -->
+    <application android:name=".VibeifyApp" android:label="VIBEIFY" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:theme="@style/Theme.Vibeify" android:usesCleartextTraffic="false" android:networkSecurityConfig="@xml/network_security_config" android:allowBackup="false" android:supportsRtl="true">
+        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity>
+        <service android:name=".PlaybackService" android:exported="true" android:foregroundServiceType="mediaPlayback">
+            <intent-filter><action android:name="androidx.media3.session.MediaSessionService"/><action android:name="android.media.session.MediaButtonReceiver"/></intent-filter>
+        </service>
+    </application>
+</manifest>

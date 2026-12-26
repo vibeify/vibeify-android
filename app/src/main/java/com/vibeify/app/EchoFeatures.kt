@@ -48,7 +48,8 @@ object PlaylistTransfer {
             val tracks = JSONArray()
             pl.tracks.take(500).forEach { t ->
                 tracks.put(JSONObject().put("id", t.id).put("title", t.title)
-                    .put("artist", t.artist).put("duration", t.duration).put("art", t.art))
+                    .put("artist", t.artist).put("duration", t.duration).put("art", t.art)
+                    .put("preview", t.previewUrl ?: ""))
             }
             arr.put(JSONObject().put("name", pl.name).put("description", pl.description)
                 .put("createdAt", pl.createdAt).put("tracks", tracks))
@@ -67,14 +68,16 @@ object PlaylistTransfer {
         return Track(id,
             o.optString("title").take(300).ifBlank { "Unknown song" },
             o.optString("artist").take(300).ifBlank { "Unknown artist" },
-            o.optInt("duration").coerceIn(0, 86_400), art)
+            o.optInt("duration").coerceIn(0, 86_400), art, null, null,
+            o.optString("preview").take(2048)
+                .takeIf { it.startsWith("https://") })
     }
 
     private fun parsePlaylist(o: JSONObject, index: Int): Playlist? {
         val ta = o.optJSONArray("tracks") ?: return null
         val tracks = (0 until minOf(ta.length(), 500))
             .mapNotNull { ta.optJSONObject(it)?.let { t -> parseTrack(t) } }
-            .distinctBy { it.id }
+            .let { SongDedupe.dedupe(it) }
         // Fresh id on import: an imported file can never overwrite or
         // collide with a playlist already in the library.
         return Playlist("imp${System.currentTimeMillis()}-$index",
@@ -112,7 +115,7 @@ object PlaylistTransfer {
                     } else {
                         val tracks = (0 until minOf(arr.length(), 500))
                             .mapNotNull { arr.optJSONObject(it)?.let { t -> parseTrack(t) } }
-                            .distinctBy { it.id }
+                            .let { SongDedupe.dedupe(it) }
                         if (tracks.isNotEmpty()) out.add(Playlist(
                             "imp${System.currentTimeMillis()}-0", "Imported playlist", "",
                             tracks, System.currentTimeMillis()))
@@ -132,8 +135,13 @@ object PlaylistTransfer {
 
 fun shareText(ctx: Context, title: String, text: String) {
     try {
+        // A chooser needs an Activity context; from any other context
+        // Android throws, which used to make Share look dead.
         val intent = Intent(Intent.ACTION_SEND).setType("text/plain")
             .putExtra(Intent.EXTRA_SUBJECT, title).putExtra(Intent.EXTRA_TEXT, text)
-        ctx.startActivity(Intent.createChooser(intent, title))
+        val chooser = Intent.createChooser(intent, title)
+        if (ctx !is android.app.Activity)
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(chooser)
     } catch (e: Exception) { }
 }

@@ -17,6 +17,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 
 data class Track(val id: String = "", val title: String = "", val artist: String = "",
@@ -29,6 +30,218 @@ data class Track(val id: String = "", val title: String = "", val artist: String
     val art get() = (artworkURL ?: albumArtworkURL ?: "")
         .let { if (it.startsWith("http://")) "https://" + it.removePrefix("http://") else it }
 }
+/**
+ * Strong same-song dedupe, mirroring the website (utils/format.ts).
+ * The app used to distinctBy exact "title|first artist", so one song
+ * catalogued as "Tum Hi Ho", "Tum Hi Ho (From Aashiqui 2)",
+ * "Arijit Singh - Tum Hi Ho", "Tum Hi Ho - Remix" and
+ * "Raataan/Rataan Lambiyan" showed five times on one screen.
+ * Normalisation strips bracketed/feat tails and variant suffixes,
+ * folds transliteration spellings (ph/f, v/w, z/j, q/k, doubled
+ * letters), and sameSong adds fuzzy token matching.
+ */
+object SongDedupe {
+    private val SUFFIXES = listOf(
+        "trending version", "slowed reverb", "slowed and reverb", "sped up",
+        "bass boosted", "lofi", "lo fi", "remix", "reprise", "version",
+        "cover", "unplugged", "8d audio", "8d", "official audio",
+        "official video", "official music video", "music video",
+        "lyrical video", "lyric video", "full song", "full video",
+        "with lyrics", "lyrics", "lyrical", "official", "audio", "video",
+        "song", "hd", "4k", "male version", "female version",
+        "duet version", "new song", "latest song", "title track",
+        "original version", "movie version", "film version",
+        "album version", "single version", "radio edit",
+        "extended version", "extended mix", "club mix", "dance mix",
+        "dj remix", "jhankar beats", "jhankar", "acoustic version",
+        "piano version", "guitar version", "flute version",
+        "instrumental version", "instrumental", "karaoke version",
+        "karaoke", "live version", "live", "acoustic", "mashup",
+        "medley", "jukebox", "non stop", "nonstop", "all songs",
+        "best songs", "top songs", "new version", "remastered",
+        "remaster", "video song", "audio song", "mp3 song", "mp3",
+        "whatsapp status", "status video", "ringtone", "female cover",
+        "male cover", "duet", "reprise version", "slow version",
+        "fast version",
+    )
+    private val BRACKETED = Regex("""\(.*?\)|\[.*?\]""")
+    private val FEAT_TAIL = Regex("""\b(feat\.?|ft|featuring)\b.*$""")
+    private val NON_WORD = Regex("""[^\p{L}\p{N}]+""")
+    private val YEAR = Regex("""\b(19|20)\d{2}\b""")
+    private val DIACRITICS = Regex("""\p{Mn}+""")
+    private val DOUBLED = Regex("""(.)\1+""")
+
+    private fun foldWord(w: String): String =
+        if (w.all { it in 'a'..'z' || it in '0'..'9' })
+            DOUBLED.replace(
+                w.replace("ph", "f").replace('v', 'w')
+                    .replace('z', 'j').replace('q', 'k'), "$1")
+        else w
+
+    // normTitle runs inside every sameSong comparison; cache it (and
+    // artist tokens) or Home's cross-row claim re-runs regexes 100k+
+    // times and the screen janks.
+    private val normCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val artistCache =
+        java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
+
+    fun normTitle(title: String): String {
+        normCache[title]?.let { return it }
+        val out = normTitleRaw(title)
+        if (normCache.size > 3000) normCache.clear()
+        normCache[title] = out
+        return out
+    }
+
+    private fun normTitleRaw(title: String): String {
+        var s = java.text.Normalizer.normalize(
+            title.lowercase(), java.text.Normalizer.Form.NFKD)
+        s = DIACRITICS.replace(s, "")
+        s = BRACKETED.replace(s, " ")
+        s = FEAT_TAIL.replace(s, " ")
+        s = NON_WORD.replace(s, " ")
+        s = YEAR.replace(s, " ")
+        s = s.split(' ').filter { it.isNotEmpty() }
+            .joinToString(" ") { foldWord(it) }
+        var changed = true
+        while (changed) {
+            changed = false
+            for (suf in SUFFIXES) {
+                val folded = suf.split(' ').joinToString(" ") { foldWord(it) }
+                if (s.endsWith(" $folded")) {
+                    s = s.dropLast(folded.length + 1).trim(); changed = true
+                }
+            }
+            // Folded spellings of "official video" etc. prefixes.
+            for (pre in listOf("oficial wideo", "oficial audio", "oficial",
+                "ful song", "new song", "latest song")) {
+                if (s.startsWith("$pre ")) {
+                    s = s.drop(pre.length + 1).trim(); changed = true
+                }
+            }
+        }
+        return s
+    }
+
+    private fun titleTokens(t: String): List<String> =
+        normTitle(t).split(' ').filter { it.isNotEmpty() }
+    private fun artistTokens(a: String): Set<String> =
+        artistCache.getOrPut(a) {
+            if (artistCache.size > 2000) artistCache.clear()
+            NON_WORD.replace(a.lowercase(), " ").split(' ')
+                .filter { it.length > 2 }.toSet()
+        }
+
+    private fun editDist1(a: String, b: String): Boolean {
+        if (a == b) return true
+        if (kotlin.math.abs(a.length - b.length) > 1 ||
+            minOf(a.length, b.length) < 5) return false
+        var i = 0; var j = 0; var edits = 0
+        while (i < a.length && j < b.length) {
+            if (a[i] == b[j]) { i++; j++; continue }
+            if (++edits > 1) return false
+            when {
+                a.length > b.length -> i++
+                b.length > a.length -> j++
+                else -> { i++; j++ }
+            }
+        }
+        return edits + (a.length - i) + (b.length - j) <= 1
+    }
+
+    fun sameSong(a: Track, b: Track): Boolean {
+        if (a.id.isNotBlank() && a.id == b.id) return true
+        val ta = normTitle(a.title); val tb = normTitle(b.title)
+        if (ta.isEmpty() || tb.isEmpty()) return false
+        val aTok = titleTokens(a.title); val bTok = titleTokens(b.title)
+        val artistShared = artistTokens(a.artist)
+            .any { it in artistTokens(b.artist) }
+        if (ta == tb) {
+            // Same title, different artists = different songs ("Love" by
+            // two singers must both show). A label/composer-credited copy
+            // of the same recording still merges when the length matches,
+            // or the title is long enough to be unmistakable.
+            if (artistShared) return true
+            val durKnown = a.duration > 0 && b.duration > 0
+            if (durKnown) return kotlin.math.abs(a.duration - b.duration) <= 4
+            return aTok.size >= 3
+        }
+        if (minOf(aTok.size, bTok.size) == 1 &&
+            maxOf(aTok.size, bTok.size) <= 2) {
+            val one = if (aTok.size == 1) aTok[0] else bTok[0]
+            val other = if (aTok.size == 1) bTok else aTok
+            return artistShared && one.length >= 4 &&
+                other.any { editDist1(it, one) }
+        }
+        if (aTok.size < 2 || bTok.size < 2) return false
+        val usedB = HashSet<Int>(); var inter = 0
+        for (w in aTok) {
+            val at = bTok.indices.firstOrNull {
+                it !in usedB && editDist1(bTok[it], w) }
+            if (at != null) { usedB.add(at); inter++ }
+        }
+        val jaccard = inter.toDouble() / (aTok.size + bTok.size - inter)
+        val contained = inter == minOf(aTok.size, bTok.size)
+        if (jaccard < 0.75 && !contained) return false
+        if (artistShared) return true
+        // Label/composer-credited copies share no artist token; a 3+
+        // word title fully contained in the other is the same song,
+        // unless both lengths are known and clearly different.
+        if (a.duration > 0 && b.duration > 0 &&
+            kotlin.math.abs(a.duration - b.duration) > 15) return false
+        return contained && minOf(aTok.size, bTok.size) >= 3
+    }
+
+    private fun betterCopy(a: Track, b: Track): Track {
+        fun score(t: Track): Int {
+            var s = 0
+            if (t.art.isNotBlank()) s += 4
+            if (t.duration >= 100) s += 2
+            if (Regex("""\b(cover|karaoke|remix|lofi|slowed|sped up)\b""",
+                    RegexOption.IGNORE_CASE).containsMatchIn(t.title)) s -= 2
+            return s
+        }
+        return if (score(b) > score(a)) b else a
+    }
+
+    /** One copy of each song, better copy kept in the first slot.
+     *  Indexed by every title token + 4-letter prefix so artist-prefix
+     *  and one-letter spelling variants are always compared. */
+    fun dedupe(tracks: List<Track>): List<Track> {
+        val out = ArrayList<Track>()
+        val seenIds = HashSet<String>()
+        val buckets = HashMap<String, MutableList<Int>>()
+        fun keys(t: Track): List<String> = titleTokens(t.title).flatMap {
+            if (it.length >= 5) listOf(it, "#" + it.take(4)) else listOf(it) }
+        fun index(t: Track, idx: Int) {
+            for (k in keys(t)) {
+                val b = buckets.getOrPut(k) { mutableListOf() }
+                if (idx !in b) b.add(idx)
+            }
+        }
+        for (t in tracks) {
+            if (t.title.isBlank()) continue
+            if (t.id.isNotBlank() && t.id in seenIds) continue
+            val cand = HashSet<Int>()
+            for (k in keys(t)) buckets[k]?.let { cand.addAll(it) }
+            val at = cand.firstOrNull { sameSong(out[it], t) } ?: -1
+            if (at >= 0) {
+                out[at] = betterCopy(out[at], t); index(out[at], at)
+                if (t.id.isNotBlank()) seenIds.add(t.id)
+                continue
+            }
+            index(t, out.size); out.add(t)
+            if (t.id.isNotBlank()) seenIds.add(t.id)
+        }
+        return out
+    }
+
+    /** Deduped tracks with every already-shown song removed. */
+    fun without(tracks: List<Track>, exclude: List<Track>): List<Track> =
+        if (exclude.isEmpty()) dedupe(tracks)
+        else dedupe(tracks).filter { t -> exclude.none { sameSong(it, t) } }
+}
+
 data class SearchResponse(val tracks: List<Track> = emptyList())
 data class StreamResponse(val url: String? = null, val format: String? = null, val quality: String? = null)
 // duration/trackName/artistName come back on LRCLIB search rows and are
@@ -91,6 +304,14 @@ interface AudiusApi {
     @GET("v1/tracks/search") suspend fun search(@Query("query") q: String,
         @Query("app_name") app: String): AudiusResponse
 }
+data class MbResponse(val recordings: List<MbRecording>? = null)
+data class MbRecording(val title: String? = null, val length: Long? = null,
+    @com.google.gson.annotations.SerializedName("artist-credit") val credits: List<MbCredit>? = null)
+data class MbCredit(val name: String? = null)
+interface MusicBrainzApi {
+    @GET("ws/2/recording/") suspend fun search(@Query("query") q: String,
+        @Query("fmt") fmt: String, @Query("limit") limit: Int): MbResponse
+}
 interface VersionApi { @GET("version.json") suspend fun get(): VersionInfo }
 
 object Api {
@@ -113,17 +334,27 @@ object Api {
     val itunes: ItunesApi = make("https://itunes.apple.com/", ItunesApi::class.java)
     val deezer: DeezerApi = make("https://api.deezer.com/", DeezerApi::class.java)
     val audius: AudiusApi = make("https://discoveryprovider.audius.co/", AudiusApi::class.java)
+    val musicBrainz: MusicBrainzApi = make("https://musicbrainz.org/", MusicBrainzApi::class.java)
     private val artistImageCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** Real artist photo from Deezer (exact-name match only); never a song poster. */
     suspend fun artistImage(name: String): String? {
         val key = name.trim().lowercase(); if (key.isBlank()) return null
         artistImageCache[key]?.let { return it.ifBlank { null } }
-        val url = try {
-            deezer.searchArtist(name.trim(), 5).data.orEmpty()
-                .firstOrNull { it.name?.trim().equals(name.trim(), true) }
-                ?.let { it.picture_big ?: it.picture_medium }
-                ?.takeIf { it.startsWith("https://") && !it.contains("/artist//") }
-        } catch (e: Throwable) { null }
+        // Exact-name match only (never a song poster); a multi-credit
+        // string falls back to its lead artist, also exact-matched.
+        val candidates = listOf(name.trim(),
+            name.substringBefore(",").substringBefore("&").trim()).distinct()
+        var url: String? = null
+        for (candidate in candidates) {
+            url = try {
+                deezer.searchArtist(candidate, 5).data.orEmpty()
+                    .firstOrNull { it.name?.trim().equals(candidate, true) }
+                    ?.let { it.picture_big ?: it.picture_medium }
+                    ?.takeIf { it.startsWith("https://") && !it.contains("/artist//") }
+            } catch (e: Throwable) { null }
+            if (url != null) break
+        }
+        if (artistImageCache.size > 500) artistImageCache.clear()
         artistImageCache[key] = url.orEmpty(); return url
     }
 
@@ -215,7 +446,7 @@ object Api {
     }
     private val previews = mutableMapOf<String, String>()
 
-    /** iTunes + Deezer + Audius merged catalog — discovery sources. */
+    /** iTunes + Deezer + Audius + MusicBrainz merged catalog — discovery sources. */
     private suspend fun catalogSearch(q: String, page: Int = 0): List<Track> {
         val itunesP = ioScope.async {
             if (page > 0) emptyList() else try {
@@ -223,7 +454,7 @@ object Api {
                     .filter { !it.trackName.isNullOrBlank() && !it.artistName.isNullOrBlank() }
                     .map { r ->
                         val id = extId(r.trackName!!.trim(), r.artistName!!.trim())
-                        r.previewUrl?.let { synchronized(previews) { previews[id] = it } }
+                        safeArt(r.previewUrl)?.let { synchronized(previews) { if (previews.size > 1000) previews.clear(); previews[id] = it } }
                         Track(id, r.trackName.trim(), r.artistName.trim(),
                             ((r.trackTimeMillis ?: 0L) / 1000).toInt(),
                             r.artworkUrl100?.replace("100x100", "600x600"), null, "itunes", r.previewUrl)
@@ -236,7 +467,7 @@ object Api {
                     .filter { !it.title.isNullOrBlank() && !it.artist?.name.isNullOrBlank() }
                     .map { r ->
                         val id = extId(r.title!!.trim(), r.artist!!.name!!.trim())
-                        r.preview?.let { synchronized(previews) { previews[id] = it } }
+                        safeArt(r.preview)?.let { synchronized(previews) { if (previews.size > 1000) previews.clear(); previews[id] = it } }
                         Track(id, r.title.trim(), r.artist.name.trim(), r.duration ?: 0,
                             r.album?.cover_big ?: r.album?.cover_medium, null, "deezer", r.preview)
                     }
@@ -252,31 +483,44 @@ object Api {
                         r.artwork?.big ?: r.artwork?.small, null, "audius", null) }
             } catch (e: CancellationException) { throw e } catch (e: Throwable) { emptyList() }
         }
-        return (itunesP.await() + deezerP.await() + audiusP.await()).map { it.safe() }
+        val main = itunesP.await() + deezerP.await() + audiusP.await()
+        // Free MusicBrainz fallback widens thin results (metadata only).
+        val extra = if (page == 0 && main.size < 12) try {
+            musicBrainz.search(q, "json", 25).recordings.orEmpty()
+                .filter { !it.title.isNullOrBlank() && !it.credits?.firstOrNull()?.name.isNullOrBlank() }
+                .map { r -> val a = r.credits!!.first().name!!.trim()
+                    Track(extId(r.title!!.trim(), a), r.title.trim(), a,
+                        ((r.length ?: 0L) / 1000).toInt(), null, null, "musicbrainz", null) }
+        } catch (e: CancellationException) { throw e } catch (e: Throwable) { emptyList() }
+        else emptyList()
+        return (main + extra).map { it.safe() }
     }
 
     /** Paginated catalog page for infinite scroll (Deezer index). */
     suspend fun searchMore(query: String, page: Int): List<Track> {
         val q = query.trim().take(120)
         if (q.isBlank() || page < 1) return emptyList()
-        return catalogSearch(q, page)
-            .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
+        return SongDedupe.dedupe(catalogSearch(q, page))
     }
 
     /** Artist discography: big iTunes+Deezer+Audius pool, paginated. */
     suspend fun artistTracks(name: String, page: Int = 0): List<Track> {
         val q = name.trim().take(120)
         if (q.isBlank()) return emptyList()
-        val pools = if (page == 0) listOf(
-            catalogSearch(q), catalogSearch("best of $q"),
-            catalogSearch("$q songs"), catalogSearch(q, 1), catalogSearch(q, 2)
+        // Pools in parallel: sequentially this was five catalog batches
+        // back to back and the artist page crawled.
+        val poolQueries: List<Pair<String, Int>> = if (page == 0) listOf(
+            q to 0, "best of $q" to 0, "$q songs" to 0, q to 1, q to 2
         ) else listOf(
-            catalogSearch(q, page + 2),
-            catalogSearch("$q " + listOf("hits","romantic","new","old","songs")[page % 5], page)
+            q to page + 2,
+            "$q " + listOf("hits","romantic","new","old","songs")[page % 5] to page
         )
+        val pools = coroutineScope {
+            poolQueries.map { (query, p) -> async { catalogSearch(query, p) } }
+                .map { it.await() }
+        }
         val want = q.lowercase()
-        val all = pools.flatten()
-            .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
+        val all = SongDedupe.dedupe(pools.flatten())
         val mine = all.filter { t -> t.artist.split(",", "&").any {
             val c = it.trim().lowercase(); c == want || c.contains(want) || want.contains(c) } }
         return (if (mine.size >= 8) mine else all).take(300)
@@ -294,13 +538,14 @@ object Api {
                 // (Krishna, 2026-12-26). Saavn resolves streams only.
                 var pool = catalogSearch(q)
                 if (pool.size < 14) {
-                    pool = pool + catalogSearch("best of $q") +
-                        catalogSearch("$q songs") + catalogSearch(q, 1)
+                    pool = pool + coroutineScope {
+                        listOf(async { catalogSearch("best of $q") },
+                            async { catalogSearch("$q songs") },
+                            async { catalogSearch(q, 1) })
+                            .flatMap { it.await() }
+                    }
                 }
-                val r = pool
-                    .distinctBy { it.id }
-                    .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
-                    .take(150)
+                val r = SongDedupe.dedupe(pool).take(150)
                 if (r.isNotEmpty()) searchCache.put(key, r, 10 * 60 * 1000L)
                 r
             } }
@@ -309,27 +554,66 @@ object Api {
         finally { synchronized(inFlight) { if (inFlight[key] === deferred) inFlight.remove(key) } }
     }
 
+    /** How surely a Saavn candidate is the catalog track asked for. */
+    private fun matchScore(want: Track, cand: Track): Int {
+        if (SongDedupe.sameSong(want, cand)) return 100
+        val wt = SongDedupe.normTitle(want.title)
+        val ct = SongDedupe.normTitle(cand.title)
+        if (wt.isEmpty() || ct.isEmpty()) return 0
+        var score = 0
+        if (wt == ct) score += 70
+        else {
+            val wTok = wt.split(' ').toSet(); val cTok = ct.split(' ').toSet()
+            val inter = wTok.intersect(cTok).size
+            score += (50.0 * inter / maxOf(wTok.size, cTok.size)).toInt()
+        }
+        val wantArtist = want.artist.lowercase()
+        if (cand.artist.split(",", "&").any {
+                val c = it.trim().lowercase()
+                c.isNotBlank() && (wantArtist.contains(c) || c.contains(
+                    wantArtist.substringBefore(",").trim())) }) score += 25
+        if (want.duration > 0 && cand.duration > 0) {
+            val diff = kotlin.math.abs(want.duration - cand.duration)
+            score += when { diff <= 4 -> 10; diff <= 12 -> 4; diff > 30 -> -25; else -> 0 }
+        }
+        return score
+    }
+
     /**
      * Central stream-URL fetch for play / preload / download: validated
      * id, retry policy above, and only http(s) URLs are ever handed to
      * the player or DownloadManager. Null means "could not play".
      */
-    suspend fun stream(trackId: String): String? {
-        val id = trackId.trim()
+    suspend fun stream(track: Track, allowPreview: Boolean = true): String? {
+        val id = track.id.trim()
         if (id.isBlank() || id.length > 512) return null
         if (id.startsWith("ext1.")) {
             // Catalog track: match on Saavn by title+artist, else preview.
+            // The match is VERIFIED (same-song test / title+artist score):
+            // taking the first search hit played a different song whenever
+            // Saavn ranked a remix or a same-title track first.
             val meta = parseExtId(id)
-            if (meta != null) {
-                for (q in listOf("${meta.first} ${meta.second}", meta.first)) {
+            val want = Track(id, track.title.ifBlank { meta?.first.orEmpty() },
+                track.artist.ifBlank { meta?.second.orEmpty() }, track.duration)
+            if (want.title.isNotBlank()) {
+                for (q in listOf("${want.title} ${want.artist}", want.title)) {
                     val found = try {
                         saavn.search(q).tracks.orEmpty().map { it.safe() }
-                            .firstOrNull { it.id.isNotBlank() }
-                    } catch (e: Throwable) { null }
-                    if (found != null) stream(found.id)?.let { return it }
+                            .filter { it.id.isNotBlank() && !it.id.startsWith("ext1.") }
+                            .map { cand -> cand to matchScore(want, cand) }
+                            .filter { it.second >= 60 }
+                            .maxByOrNull { it.second }?.first
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Throwable) { null }
+                    if (found != null) stream(found, allowPreview = false)
+                        ?.let { return it }
                 }
             }
-            return synchronized(previews) { previews[id] }
+            // 30-second preview is a last resort for PLAYBACK only; a
+            // download must never silently save a preview as the song.
+            if (!allowPreview) return null
+            return safeArt(track.previewUrl)
+                ?: synchronized(previews) { previews[id] }
         }
         val url = withRetry("stream") { saavn.stream(id).url } ?: return null
         // Stream validation: https only (http upgraded), real host, bounded.
@@ -412,9 +696,16 @@ object Api {
         val titles = listOf(cleanTitle, rawTitle.substringBefore("(").trim(), rawTitle).distinct().filter { it.isNotBlank() }
         val dur = track.duration.takeIf { it > 0 }
         // 1) Exact signature (cached first, then live), every title variant.
+        // A plain exact hit is kept as the fallback instead of being
+        // thrown away and refetched later (that was 3 wasted calls).
+        var exactPlain: LyricsResult? = null
         for (title in titles) {
-            try { fromLrc(lrc.getCached(artist, title, dur))?.let { if (it.synced) return it } } catch (e: Exception) { }
-            try { fromLrc(lrc.get(artist, title, dur))?.let { if (it.synced) return it } } catch (e: Exception) { }
+            try { fromLrc(lrc.getCached(artist, title, dur))?.let {
+                if (it.synced) return it; if (exactPlain == null) exactPlain = it } }
+            catch (e: Exception) { }
+            try { fromLrc(lrc.get(artist, title, dur))?.let {
+                if (it.synced) return it; if (exactPlain == null) exactPlain = it } }
+            catch (e: Exception) { }
         }
         // 2) Structured + free-text search; prefer synced, closest duration.
         val searches: List<suspend () -> List<LrcResponse>> = listOf(
@@ -425,6 +716,7 @@ object Api {
         )
         var plainFallback: LyricsResult? = null
         var syncedFallback: LyricsResult? = null
+        // (plainFallback is filled by step 1 above via exactPlain.)
         // Rank: synced first, then closest duration to the playing track
         // (unknown duration counts as a large mismatch, never excluded),
         // then exact title/artist match as the tiebreak.
@@ -435,9 +727,16 @@ object Api {
             val artistBonus = if (r.artistName?.contains(artist, true) == true) 0.0 else 2.0
             return diff + titleBonus + artistBonus
         }
-        for (search in searches) {
+        // The four search variants run in parallel and are judged in
+        // their original priority order; sequentially they could add
+        // four round-trips of dead time before lyrics appeared.
+        val searchResults: List<List<LrcResponse>> = coroutineScope {
+            searches.map { search -> async {
+                try { search() } catch (e: Exception) { emptyList() } } }
+                .map { it.await() }
+        }
+        for (results in searchResults) {
             try {
-                val results = search()
                 val ranked = results.mapNotNull { r -> fromLrc(r)?.let { it to r } }
                     .sortedWith(compareByDescending<Pair<LyricsResult, LrcResponse>> { it.first.synced }
                         .thenBy { rank(it.second) })
@@ -455,10 +754,8 @@ object Api {
             } catch (e: Exception) { }
         }
         if (syncedFallback != null) return syncedFallback
-        // 3) Exact plain from step 1 variants.
-        for (title in titles) {
-            try { fromLrc(lrc.getCached(artist, title, dur))?.let { return it } } catch (e: Exception) { }
-        }
+        // 3) Exact plain kept from step 1, then search plain.
+        if (exactPlain != null) return exactPlain
         if (plainFallback != null) return plainFallback
         // 4) lyrics.ovh plain fallback (direct, title variants).
         for (title in titles) {

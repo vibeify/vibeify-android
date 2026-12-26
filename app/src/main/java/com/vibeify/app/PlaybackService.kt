@@ -16,8 +16,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
-import androidx.media3.common.Player
-import androidx.media3.session.MediaSession.ConnectionResult
 import java.io.File
 
 class PlaybackService : MediaSessionService() {
@@ -72,16 +70,12 @@ class PlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true).setWakeMode(androidx.media3.common.C.WAKE_MODE_NETWORK).build()
         val intent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        session = MediaSession.Builder(this, player).setSessionActivity(intent)
-            .setCallback(object : MediaSession.Callback {
-                override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): ConnectionResult {
-                    val commands = ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon().build()
-                    val playerCommands = Player.Commands.Builder().addAllCommands().build()
-                    return ConnectionResult.AcceptedResultBuilder(session)
-                        .setAvailableSessionCommands(commands)
-                        .setAvailablePlayerCommands(playerCommands).build()
-                }
-            }).build()
+        // Default MediaSession callback on purpose: the previous custom
+        // onConnect granted EVERY player command to ANY app that
+        // connected to this exported service. The default grants the
+        // standard playback commands notification/Bluetooth/Wear need.
+        session = MediaSession.Builder(this, player)
+            .setSessionActivity(intent).build()
         // Lock screen / Bluetooth / notification controls come from the
         // MediaSession + default MediaNotification.Provider automatically.
     }
