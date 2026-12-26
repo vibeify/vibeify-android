@@ -17,12 +17,12 @@ jobs:
           test -n "$RUN_ID" && test "$RUN_ID" != "null"
           gh run download "$RUN_ID" --repo vibeify/vibeify-android --name VIBEIFY-APK --dir .
           ls -lh VIBEIFY.apk
-      - name: Create or update v5.6 release
+      - name: Create or update v5.9 release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v5.6 --repo vibeify/vibeify-android >/dev/null 2>&1; then
-            gh release upload v5.6 VIBEIFY.apk --repo vibeify/vibeify-android --clobber
+          if gh release view v5.9 --repo vibeify/vibeify-android >/dev/null 2>&1; then
+            gh release upload v5.9 VIBEIFY.apk --repo vibeify/vibeify-android --clobber
           else
-            gh release create v5.6 VIBEIFY.apk --repo vibeify/vibeify-android --title "VIBEIFY 5.6" --notes "VIBEIFY v5.6 (versionCode 21) signed release APK."
+            gh release create v5.9 VIBEIFY.apk --repo vibeify/vibeify-android --title "VIBEIFY 5.9" --notes "VIBEIFY v5.9 (versionCode 24) signed release APK."
           fi
