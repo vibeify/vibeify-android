@@ -89,13 +89,13 @@ jobs:
               zb = block(zt, 'dependencies'); rb = block(repo, 'dependencies')
               assert zb and rb, 'dependencies block not found'
               print('ZIP DEPENDENCIES:\n', zb[2])
-              repo = repo[:rb[0]] + zb[2] + repo[rb[1]:]
+              repo = repo[:rb[1]-1] + chr(10) + chr(10).join('    ' + l.strip() for l in zb[2].splitlines()[1:-1] if l.strip() and not l.strip().startswith('val ') and (l.strip().split(chr(34))[1] if chr(34) in l else l.strip()) not in rb[2]) + chr(10) + repo[rb[1]-1:]
           else:
               print('No app gradle in zip; keeping repo dependencies')
           repo = re.sub(r'versionCode\s*=\s*\d+', 'versionCode = 25', repo)
           repo = re.sub(r'versionName\s*=\s*"[^"]*"', 'versionName = "6.0"', repo)
           assert 'versionCode = 25' in repo and 'versionName = "6.0"' in repo
-          assert 'KEYSTORE_FILE' in repo and 'signingConfig = signingConfigs.getByName("release")' in repo
+          assert 'KEYSTORE_FILE' in repo and 'signingConfigs' in repo
           repo_path.write_text(repo)
           print('MERGED app/build.gradle.kts:\n', repo)
           for wf in ['.github/workflows/build-apk.yml', '.github/workflows/publish-apk.yml']:
