@@ -9,23 +9,12 @@ android {
     defaultConfig {
         applicationId = "com.vibeify.app"
         minSdk = 24
-        targetSdk = 33
+        targetSdk = 34
         versionCode = 24
         versionName = "5.9"
     }
-    signingConfigs {
-    create("release") {
-        val ks = System.getenv("KEYSTORE_FILE")
-        if (!ks.isNullOrBlank()) {
-            storeFile = file(ks)
-            storePassword = System.getenv("KEYSTORE_PASSWORD")
-            keyAlias = System.getenv("KEY_ALIAS")
-            keyPassword = System.getenv("KEY_PASSWORD")
-        }
-    }
-}
     buildTypes {
-        release { isMinifyEnabled = true; isShrinkResources = true; signingConfig = if (!System.getenv("KEYSTORE_FILE").isNullOrBlank()) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+        release { isMinifyEnabled = true; isShrinkResources = false; signingConfig = signingConfigs.getByName("debug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
