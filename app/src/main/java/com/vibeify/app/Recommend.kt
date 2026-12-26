@@ -364,8 +364,11 @@ object Recommend {
         // so one big playlist cannot drown out likes and listening.
         val playlistWeightByArtist = HashMap<String, Double>()
         var playlistTracks = 0
-        for (p in playlists) {
-            for (t in p.tracks) {
+        // Bounded like the CF baskets: this runs on the main thread while
+        // Home composes, and a 100-playlist x 500-track library would
+        // otherwise regex-scan 50k tracks and freeze/crash the open.
+        for (p in playlists.take(30)) {
+            for (t in p.tracks.take(60)) {
                 playlistTracks++
                 if (hasSignal(t.id, SignalType.PLAYLIST)) continue
                 val lead = leadKey(t)
@@ -420,7 +423,8 @@ object Recommend {
             moods = moods,
             likedIds = liked.map { it.id }.toSet(),
             likedTitles = liked.map { normTitle(it.title) }.toSet(),
-            playlistTitles = playlists.flatMap { p -> p.tracks.map { normTitle(it.title) } }.toSet(),
+            playlistTitles = playlists.take(30)
+                .flatMap { p -> p.tracks.take(60).map { normTitle(it.title) } }.toSet(),
             recentPosById = recent.mapIndexed { i, t -> t.id to i }.toMap(),
             recentPosByTitle = recent.mapIndexed { i, t -> normTitle(t.title) to i }.toMap(),
             notInterestedIds = signals.filter {

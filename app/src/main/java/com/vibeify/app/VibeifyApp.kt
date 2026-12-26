@@ -13,7 +13,14 @@ import coil.memory.MemoryCache
  *  - Disk cache: 128 MB in cacheDir/image_cache (cleared by Android if space is low)
  */
 class VibeifyApp : Application(), ImageLoaderFactory {
-    override fun newImageLoader(): ImageLoader =
+    override fun onCreate() {
+        super.onCreate()
+        // Local-only diagnostics (capped on-device log, nothing uploaded).
+        // Guarded: diagnostics must never be why the app fails to open.
+        try { Diagnostics.install(this) } catch (e: Throwable) { }
+    }
+
+    override fun newImageLoader(): ImageLoader = try {
         ImageLoader.Builder(this)
             .memoryCache {
                 MemoryCache.Builder(this)
@@ -23,7 +30,11 @@ class VibeifyApp : Application(), ImageLoaderFactory {
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(128L * 1024 * 1024)
+                    // Data saver: 32 MB artwork cache instead of 128 MB
+                    // (read at app start; applies from the next reopen).
+                    .maxSizeBytes(
+                        if (prefBool(this@VibeifyApp, "dataSaver", false))
+                            32L * 1024 * 1024 else 128L * 1024 * 1024)
                     .build()
             }
             // Artwork URLs are stable; keep them cached even if the CDN
@@ -31,4 +42,10 @@ class VibeifyApp : Application(), ImageLoaderFactory {
             .respectCacheHeaders(false)
             .crossfade(true)
             .build()
+    } catch (e: Throwable) {
+        // Coil asks for this loader while the first artwork row is
+        // composing; a cache-directory failure here must degrade to
+        // Coil's default loader, never crash the app on open.
+        ImageLoader.Builder(this).crossfade(true).build()
+    }
 }

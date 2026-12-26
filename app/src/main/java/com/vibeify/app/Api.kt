@@ -12,6 +12,11 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 
 data class Track(val id: String = "", val title: String = "", val artist: String = "",
@@ -74,10 +79,13 @@ object Api {
 
     // Gson can inject nulls into non-null Kotlin fields when the API omits a
     // field; sanitise every track so UI/player code can never NPE on a tap.
-    private fun Track.safe() = copy(id = id.orEmpty(), title = title.orEmpty().ifBlank { "Unknown song" },
+    private fun safeArt(u: String?): String? = u?.trim()
+        ?.let { if (it.startsWith("http://")) "https://" + it.removePrefix("http://") else it }
+        ?.takeIf { it.startsWith("https://") && it.length <= 2048 }
+    private fun Track.safe() = copy(id = id.orEmpty().trim(), title = title.orEmpty().ifBlank { "Unknown song" },
         artist = artist.orEmpty().ifBlank { "Unknown artist" },
-        artworkURL = artworkURL?.takeIf { it.isNotBlank() },
-        albumArtworkURL = albumArtworkURL?.takeIf { it.isNotBlank() })
+        duration = duration.coerceIn(0, 6 * 60 * 60),
+        artworkURL = safeArt(artworkURL), albumArtworkURL = safeArt(albumArtworkURL))
 
     /**
      * Central retry policy for the music API: up to 3 attempts on network
@@ -92,7 +100,9 @@ object Api {
         while (true) {
             try { return block() }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
+            catch (e: Throwable) {
+                // Errors too (e.g. a stripped class in a release build):
+                // a provider failure empties the section, never crashes.
                 val code = (e as? HttpException)?.code()
                 val retryable = e is IOException || code == 429 || (code != null && code >= 500)
                 if (!retryable || ++attempt >= 3) {
@@ -124,10 +134,19 @@ object Api {
             if (System.currentTimeMillis() - hit.first > ttlMs) { map.remove(key); return null }
             return hit.second
         }
-        @Synchronized fun put(key: String, value: V) { map[key] = System.currentTimeMillis() to value }
+        @Synchronized fun put(key: String, value: V, ttlMs: Long = 6 * 60 * 60 * 1000L) {
+            val now = System.currentTimeMillis()
+            // Cleanup on write: expired entries never linger past their TTL.
+            map.entries.removeAll { now - it.value.first > ttlMs }
+            map[key] = now to value
+        }
     }
     private val searchCache = TtlCache<List<Track>>(50)
     private val lyricsCache = TtlCache<LyricsResult>(100)
+    // In-flight dedupe: Home sections + a search asking for the same
+    // query at once share one network call instead of racing duplicates.
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlight = mutableMapOf<String, Deferred<List<Track>>>()
 
     suspend fun search(rawQuery: String): List<Track> {
         // Validate + bound input before it reaches the network.
@@ -135,14 +154,20 @@ object Api {
         if (q.isBlank()) return emptyList()
         val key = q.lowercase()
         searchCache.get(key, 10 * 60 * 1000L)?.let { return it }
-        val r = withRetry("search") {
-            saavn.search(q).tracks.orEmpty().map { it.safe() }.filter { it.id.isNotBlank() }
-                .distinctBy { it.id }
-                .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
-                .take(100)
-        } ?: return emptyList()
-        if (r.isNotEmpty()) searchCache.put(key, r)
-        return r
+        val deferred = synchronized(inFlight) {
+            inFlight.getOrPut(key) { ioScope.async {
+                val r = withRetry("search") {
+                    saavn.search(q).tracks.orEmpty().map { it.safe() }.filter { it.id.isNotBlank() }
+                        .distinctBy { it.id }
+                        .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
+                        .take(100)
+                } ?: emptyList()
+                if (r.isNotEmpty()) searchCache.put(key, r, 10 * 60 * 1000L)
+                r
+            } }
+        }
+        try { return deferred.await() }
+        finally { synchronized(inFlight) { if (inFlight[key] === deferred) inFlight.remove(key) } }
     }
 
     /**
@@ -154,13 +179,33 @@ object Api {
         val id = trackId.trim()
         if (id.isBlank() || id.length > 200) return null
         val url = withRetry("stream") { saavn.stream(id).url } ?: return null
-        return url?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+        // Stream validation: https only (http upgraded), real host, bounded.
+        val clean = url?.trim()
+            ?.let { if (it.startsWith("http://")) "https://" + it.removePrefix("http://") else it }
+            ?: return null
+        val host = try { java.net.URI(clean).host } catch (e: Exception) { null }
+        return clean.takeIf { it.startsWith("https://") && !host.isNullOrBlank() && it.length <= 4096 }
     }
+
+    /** Cheap health probe (static version file, no search quota used). */
+    suspend fun health(): Boolean = try {
+        withRetry("health") { version.get().safe() } != null
+    } catch (e: CancellationException) { throw e }
+    catch (e: Throwable) { false }
 
     data class Line(val timeMs: Long, val text: String)
     data class LyricsResult(val lines: List<Line> = emptyList(), val synced: Boolean = false,
         val source: String? = null)
 
+    // Instrumental markers are not lyrics: dot runs, music notes and
+    // bracket-only tags like [Instrumental] never reach the screen.
+    private fun isLyricText(text: String): Boolean {
+        val t = text.trim()
+        if (t.isBlank()) return false
+        if (t.all { it in ".\u2026\u00B7\u2022-_*~\u266A\u266B\u266C " }) return false
+        if (t.matches(Regex("^\\[.*]$")) || t.matches(Regex("^\\(.*\\)$"))) return false
+        return t.any { it.isLetterOrDigit() }
+    }
     private fun parseSynced(s: String?): List<Line> {
         if (s.isNullOrBlank()) return emptyList()
         // [offset:+/-ms] shifts every line; a positive offset shows lyrics
@@ -172,16 +217,16 @@ object Api {
             // (a repeated chorus line becomes one entry per stamp).
             val stamps = Regex("""\[(\d+):(\d+)[.:](\d+)]""").findAll(l).toList()
             val text = l.replace(Regex("""\[[^]]*]"""), "").trim()
-            if (stamps.isEmpty() || text.isBlank()) emptyList()
+            if (stamps.isEmpty() || !isLyricText(text)) emptyList()
             else stamps.map { m ->
                 val t = m.groupValues[1].toLong() * 60000 + m.groupValues[2].toLong() * 1000 +
                     m.groupValues[3].padEnd(3, '0').take(3).toLong()
                 Line((t - offsetMs).coerceAtLeast(0L), text)
             }
-        }.sortedBy { it.timeMs }
+        }.sortedBy { it.timeMs }.distinctBy { it.timeMs to it.text }
     }
     private fun parsePlain(s: String?): List<Line> =
-        s?.lines()?.map { it.trim() }?.filter { it.isNotBlank() }?.map { Line(-1, it) } ?: emptyList()
+        s?.lines()?.map { it.trim() }?.filter { isLyricText(it) }?.map { Line(-1, it) } ?: emptyList()
     private fun fromLrc(r: LrcResponse?): LyricsResult? {
         if (r == null) return null
         val synced = parseSynced(r.syncedLyrics)
@@ -201,7 +246,7 @@ object Api {
         }
         val result = try { lyricsInner(track) }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { LyricsResult() }
+            catch (e: Throwable) { LyricsResult() }
         lyricsCache.put(key, result)
         return result
     }

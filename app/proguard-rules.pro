@@ -31,3 +31,12 @@
 -keep class kotlinx.coroutines.** { *; }
 -dontwarn kotlinx.coroutines.**
 -keep class androidx.compose.runtime.** { *; }
+# Lifecycle/activity/saved-state + Guava futures (MediaController) use
+# reflection/service loading under the hood; keep them whole too.
+-keep class androidx.lifecycle.** { *; }
+-keep class androidx.activity.** { *; }
+-keep class androidx.savedstate.** { *; }
+-keep class com.google.common.util.concurrent.** { *; }
+-dontwarn com.google.common.**
+# Keep line numbers so Diagnostics crash frames name the exact line.
+-keepattributes SourceFile,LineNumberTable

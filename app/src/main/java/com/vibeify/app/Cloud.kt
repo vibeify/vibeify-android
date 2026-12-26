@@ -35,6 +35,32 @@ object Cloud {
     lateinit var auth: FirebaseAuth
     lateinit var db: FirebaseDatabase
     var user by mutableStateOf<FirebaseUser?>(null)
+    // Last known profile for DISPLAY ONLY while Firebase restores the
+    // session, so Library never flashes "Guest / Log in" on open.
+    // Admin/download/sync gates still use the verified user only.
+    var cachedName by mutableStateOf<String?>(null)
+    var cachedEmail by mutableStateOf<String?>(null)
+    var cachedPhoto by mutableStateOf<String?>(null)
+    private var appCtx: Context? = null
+    private fun cacheProfile(u: FirebaseUser?) {
+        cachedName = u?.displayName?.ifBlank { null }
+        cachedEmail = u?.email
+        cachedPhoto = u?.photoUrl?.toString()
+        try {
+            val e = appCtx?.getSharedPreferences("vibeify_auth_cache", Context.MODE_PRIVATE)?.edit()
+            if (u == null) e?.clear() else e?.putString("name", cachedName)
+                ?.putString("email", cachedEmail)?.putString("photo", cachedPhoto)
+            e?.apply()
+        } catch (e: Throwable) { }
+    }
+    private fun readCachedProfile(ctx: Context) {
+        try {
+            val sp = ctx.getSharedPreferences("vibeify_auth_cache", Context.MODE_PRIVATE)
+            cachedName = sp.getString("name", null)?.ifBlank { null }
+            cachedEmail = sp.getString("email", null)?.ifBlank { null }
+            cachedPhoto = sp.getString("photo", null)?.ifBlank { null }
+        } catch (e: Throwable) { }
+    }
     var config by mutableStateOf(SiteConfig())
     var configLoaded by mutableStateOf(false)
     // Last cloud failure, shown in the app in English (never silent).
@@ -44,15 +70,21 @@ object Cloud {
     // (and resurrect deletions) before the cloud state is known.
     var pullDoneUid by mutableStateOf<String?>(null)
     fun clearSyncError() { syncError = null }
+    /** True once Firebase is initialised (party code checks this). */
+    val ready: Boolean get() = ::db.isInitialized
     val isAdmin: Boolean get() = user?.email == "work06731@gmail.com" && user?.isEmailVerified == true
     val canDownload: Boolean get() = isAdmin || config.downloadForAll
 
     fun init(ctx: Context) {
         if (started) return; started = true
-        try { initInner(ctx) } catch (e: Exception) { started = false
+        // Throwable, not just Exception: a missing/stripped Firebase
+        // class (Error) must degrade to guest mode, not crash on open.
+        try { initInner(ctx) } catch (e: Throwable) { started = false
             syncError = "Cloud sync could not start. Please reopen the app." }
     }
     private fun initInner(ctx: Context) {
+        appCtx = ctx.applicationContext
+        readCachedProfile(ctx)
         val options = FirebaseOptions.Builder()
             .setApiKey("AIzaSyAMMjgDRFFz3v2kPNR_5jX8ccpSYYWKPAE")
             .setApplicationId("1:133971192757:web:872f1ad19c37984f7107fc")
@@ -64,15 +96,28 @@ object Cloud {
         auth = FirebaseAuth.getInstance(app)
         db = FirebaseDatabase.getInstance(app)
         try { db.setPersistenceEnabled(true) } catch (e: Exception) { }
+        // Bound the offline RTDB cache (library + config only) so it can
+        // never grow without limit on the phone.
+        try { db.setPersistenceCacheSizeBytes(10L * 1024 * 1024) } catch (e: Exception) { }
         user = auth.currentUser
+        if (user != null) cacheProfile(user)
         auth.addAuthStateListener {
-            val newUser = it.currentUser
-            if (newUser?.uid != user?.uid) pullDoneUid = null // account changed: pull first again
-            user = newUser; user?.let { u -> writeProfile(u) } }
+            // Listener callbacks run on the main thread: a failure here
+            // must never crash the app on open.
+            try {
+                val newUser = it.currentUser
+                if (newUser?.uid != user?.uid) pullDoneUid = null // account changed: pull first again
+                user = newUser; cacheProfile(newUser)
+                user?.let { u -> writeProfile(u) }
+            } catch (e: Throwable) { } }
         db.getReference("config").addValueEventListener(object : ValueEventListener {
             override fun onDataChange(s: DataSnapshot) {
-                fun b(k: String, d: Boolean) = s.child(k).getValue(Boolean::class.java) ?: d
-                config = SiteConfig(b("siteEnabled", true), b("downloadForAll", false))
+                try {
+                    fun b(k: String, d: Boolean) =
+                        try { s.child(k).getValue(Boolean::class.java) ?: d }
+                        catch (e: Throwable) { d }
+                    config = SiteConfig(b("siteEnabled", true), b("downloadForAll", false))
+                } catch (e: Throwable) { }
                 configLoaded = true
             }
             override fun onCancelled(e: DatabaseError) { configLoaded = true
@@ -90,12 +135,25 @@ object Cloud {
                 syncError = "Your profile could not sync. Please check your internet connection." }
     }
 
+    // Validate before any network call: bounded, well-formed email and a
+    // sane password length. Returns an English message, or null if valid.
+    private fun validateCredentials(email: String, pass: String): String? = when {
+        email.trim().length > 254 || !email.trim().contains("@") ||
+            !email.trim().substringAfter("@").contains(".") ->
+            "Please enter a valid email address."
+        pass.length < 6 -> "Please choose a stronger password (at least 6 characters)."
+        pass.length > 128 -> "That password is too long. Please use 128 characters or fewer."
+        else -> null
+    }
+
     fun signInEmail(email: String, pass: String, done: (String?) -> Unit) {
         if (!::auth.isInitialized) { done("Sign in is not ready yet. Please reopen the app."); return }
+        validateCredentials(email, pass)?.let { done(it); return }
         auth.signInWithEmailAndPassword(email.trim(), pass)
             .addOnSuccessListener { done(null) }.addOnFailureListener { done(friendly(it)) } }
     fun signUpEmail(email: String, pass: String, done: (String?) -> Unit) {
         if (!::auth.isInitialized) { done("Sign up is not ready yet. Please reopen the app."); return }
+        validateCredentials(email, pass)?.let { done(it); return }
         auth.createUserWithEmailAndPassword(email.trim(), pass)
             .addOnSuccessListener { r ->
                 r.user?.sendEmailVerification()?.addOnFailureListener {
@@ -104,6 +162,8 @@ object Cloud {
             .addOnFailureListener { done(friendly(it)) } }
     fun reset(email: String, done: (String?) -> Unit) {
         if (!::auth.isInitialized) { done("Password reset is not ready yet. Please reopen the app."); return }
+        if (email.trim().length > 254 || !email.trim().contains("@")) {
+            done("Please enter a valid email address."); return }
         auth.sendPasswordResetEmail(email.trim())
             .addOnSuccessListener { done(null) }.addOnFailureListener { done(friendly(it)) } }
     // Web OAuth client ID (already set; matches the Firebase project sender).
@@ -196,22 +256,26 @@ object Cloud {
             .addOnSuccessListener { done(null) }
             .addOnFailureListener { done(friendly(it)) }
     }
-    fun signOut() { if (::auth.isInitialized) auth.signOut() }
+    fun signOut() { cacheProfile(null); if (::auth.isInitialized) auth.signOut() }
 
     private fun trackMap(t: Track) = mapOf("id" to t.id, "title" to t.title, "artist" to t.artist,
         "duration" to t.duration, "artwork" to t.art, "albumArtwork" to (t.albumArtworkURL ?: ""))
+    // Cloud data is untrusted input (another client, a bad write): bound
+    // every field and list so it can never bloat memory or break the UI.
     private fun parseTrack(m: Map<*, *>): Track? {
-        val id = m["id"] as? String ?: return null
-        return Track(id, m["title"] as? String ?: "", m["artist"] as? String ?: "",
-            (m["duration"] as? Number)?.toInt() ?: 0,
-            (m["artwork"] as? String) ?: (m["artworkURL"] as? String),
-            m["albumArtwork"] as? String)
+        val id = (m["id"] as? String)?.trim()?.take(200)?.takeIf { it.isNotBlank() } ?: return null
+        return Track(id,
+            (m["title"] as? String)?.take(300)?.ifBlank { "Unknown song" } ?: "Unknown song",
+            (m["artist"] as? String)?.take(300)?.ifBlank { "Unknown artist" } ?: "Unknown artist",
+            ((m["duration"] as? Number)?.toInt() ?: 0).coerceIn(0, 86_400),
+            ((m["artwork"] as? String) ?: (m["artworkURL"] as? String))?.take(2048),
+            (m["albumArtwork"] as? String)?.take(2048))
     }
     private fun parseTracks(v: Any?): List<Track> = when (v) {
         is List<*> -> v.mapNotNull { (it as? Map<*, *>)?.let { m -> parseTrack(m) } }
         is Map<*, *> -> v.values.mapNotNull { (it as? Map<*, *>)?.let { m -> parseTrack(m) } }
         else -> emptyList()
-    }
+    }.take(1000)
 
     // ---- Library sync, isolated per account ----
     // A section (liked / playlists / recent) is "dirty" for an account when
@@ -220,13 +284,17 @@ object Cloud {
     // cloud on the next pull and are then pushed; clean sections take the
     // cloud copy exactly, so deletions made elsewhere never resurrect.
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("vibeify", 0)
+    // A value stored by an older build with a different type throws
+    // ClassCastException on getLong; sync bookkeeping must never crash.
+    private fun prefLong(p: android.content.SharedPreferences, key: String): Long =
+        try { p.getLong(key, 0L) } catch (e: Throwable) { 0L }
     private fun modKey(uid: String, section: String) = "libMod:$uid:$section"
     private fun syncedKey(uid: String, section: String) = "libSynced:$uid:$section"
 
     fun dirtySections(ctx: Context, uid: String): Set<String> {
         val p = prefs(ctx)
         return listOf("liked", "playlists", "recent").filter {
-            p.getLong(modKey(uid, it), 0L) > p.getLong(syncedKey(uid, it), 0L)
+            prefLong(p, modKey(uid, it)) > prefLong(p, syncedKey(uid, it))
         }.toSet()
     }
 
@@ -240,7 +308,7 @@ object Cloud {
         if (uid.isNullOrBlank() || changed.isEmpty()) return // guest library stays on device
         val p = prefs(ctx); val now = System.currentTimeMillis()
         val captured = changed.associateWith { section ->
-            val next = maxOf(now, p.getLong(modKey(uid, section), 0L) + 1)
+            val next = maxOf(now, prefLong(p, modKey(uid, section)) + 1)
             p.edit().putLong(modKey(uid, section), next).apply(); next
         }
         if (!::db.isInitialized || user?.uid != uid || pullDoneUid != uid) return // deferred
@@ -257,7 +325,7 @@ object Cloud {
                     // Clear dirty only for sections unchanged since this push.
                     val e = p.edit()
                     captured.forEach { (section, at) ->
-                        if (p.getLong(modKey(uid, section), 0L) == at)
+                        if (prefLong(p, modKey(uid, section)) == at)
                             e.putLong(syncedKey(uid, section), at) }
                     e.apply(); syncError = null
                 }
@@ -285,12 +353,14 @@ object Cloud {
             val list = when (raw) { is List<*> -> raw; is Map<*, *> -> raw.values.toList(); else -> emptyList<Any>() }
             val playlists = list.mapNotNull { item ->
                 val m = item as? Map<*, *> ?: return@mapNotNull null
-                Playlist(m["id"] as? String ?: "", m["name"] as? String ?: "Playlist",
-                    m["description"] as? String ?: "", parseTracks(m["tracks"]),
+                Playlist((m["id"] as? String)?.take(200) ?: "",
+                    (m["name"] as? String)?.take(80)?.ifBlank { "Playlist" } ?: "Playlist",
+                    (m["description"] as? String)?.take(500) ?: "",
+                    parseTracks(m["tracks"]).take(500),
                     (m["createdAt"] as? Number)?.toLong() ?: 0L)
-            }.filter { it.id.isNotBlank() }
+            }.filter { it.id.isNotBlank() }.distinctBy { it.id }.take(100)
             pullDoneUid = uid; syncError = null
-            done(liked, playlists, recent)
+            try { done(liked, playlists, recent) } catch (e: Throwable) { }
         }.addOnFailureListener {
             if (user?.uid == uid)
                 syncError = "Your library could not load from the cloud. Changes are saved on this device and will sync after it loads."

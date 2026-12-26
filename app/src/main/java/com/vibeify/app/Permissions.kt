@@ -19,11 +19,12 @@ import androidx.core.content.ContextCompat
 /**
  * First-open permission flow.
  *
- * Shows an English rationale dialog once, then requests:
- *  - POST_NOTIFICATIONS (Android 13+) for playback controls in the notification shade
- *  - READ_MEDIA_AUDIO (Android 13+) / READ_EXTERNAL_STORAGE (Android 12 and below)
- *    so downloads and cached media can be kept on the phone
- *  - WRITE_EXTERNAL_STORAGE (Android 9 and below) for saving downloads to Music/VIBEIFY
+ * Shows an English rationale dialog once, then requests only
+ * POST_NOTIFICATIONS (Android 13+) for playback controls in the
+ * notification shade. Nothing else is asked: the on-phone cache uses
+ * cacheDir and downloads use DownloadManager, so no storage or media
+ * permission is needed on any Android version. On Android 12 and below
+ * there is no dialog at all.
  *
  * The dialog is shown only until the user answers once ("Allow" or "Not now");
  * after that the app opens directly and never nags again.
@@ -35,13 +36,7 @@ fun PermissionGate(content: @Composable () -> Unit) {
 
     val wanted = remember {
         buildList {
-            if (Build.VERSION.SDK_INT >= 33) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-                add(Manifest.permission.READ_MEDIA_AUDIO)
-            } else {
-                add(Manifest.permission.READ_EXTERNAL_STORAGE)
-                if (Build.VERSION.SDK_INT <= 28) add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-            }
+            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
     val missing = remember {
@@ -51,7 +46,7 @@ fun PermissionGate(content: @Composable () -> Unit) {
     }
 
     var showRationale by remember {
-        mutableStateOf(!prefs.getBoolean("permissions_asked_v1", false) && missing.isNotEmpty())
+        mutableStateOf(!prefBool(ctx, "permissions_asked_v1", false) && missing.isNotEmpty())
     }
 
     val launcher = rememberLauncherForActivityResult(
@@ -72,11 +67,9 @@ fun PermissionGate(content: @Composable () -> Unit) {
             title = { Text("Allow permissions") },
             text = {
                 Text(
-                    "VIBEIFY needs a couple of permissions for the best experience:\n\n" +
-                        "• Notifications — show playback controls while music plays in the background.\n\n" +
-                        "• Storage / media access — save your downloads and keep cached songs " +
-                        "and artwork on your phone, so music starts faster and uses less data.\n\n" +
-                        "You can change these anytime in your phone Settings."
+                    "Allow notifications so playback controls stay in your " +
+                        "notification shade while music plays in the background.\n\n" +
+                        "You can change this anytime in your phone Settings."
                 )
             },
             confirmButton = {

@@ -32,6 +32,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.ui.input.pointer.pointerInput
@@ -269,6 +271,12 @@ class PlayerState(context: Context) {
         future.addListener({
             // future.get() throws if the service connection failed; never let
             // that crash the app - show a message and allow a later retry.
+            try { onControllerFuture(future) } catch (e: Throwable) {
+                connecting = false
+                error = "Player could not start. Please tap a song to retry." }
+        }, MoreExecutors.directExecutor())
+    }
+    private fun onControllerFuture(future: ListenableFuture<MediaController>) {
             connecting = false
             val c = try { future.get() } catch (e: Throwable) {
                 error = "Player could not start. Please reopen the app."; null }
@@ -308,7 +316,6 @@ class PlayerState(context: Context) {
                     // at 500ms wasted battery for a static position.
                     delay(if (playing || loading) 500 else 2000) } }
             }
-        }, MoreExecutors.directExecutor())
     }
     /** Disconnect this controller and stop the poller. Playback in the
      *  service is not stopped; a fresh PlayerState reconnects to it. */
@@ -412,7 +419,9 @@ class PlayerState(context: Context) {
         scope.launch {
             suspend fun streamUrl(t: Track?): String? = t?.let {
                 withContext(Dispatchers.IO) {
-                    try { Api.stream(it.id) } catch (e: Exception) { null } } }
+                    try { Api.stream(it.id) }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: Throwable) { null } } }
             val prevUrl = async { streamUrl(prevTrack) }
             val nextUrl = async { streamUrl(nextTrack) }
             val pu = prevUrl.await(); val nu = nextUrl.await()
@@ -491,7 +500,9 @@ class PlayerState(context: Context) {
             while (c == null && waited < 5000) { delay(150); waited += 150; c = controller }
             if (gen != generation) return@launch
             if (c == null) { loading = false; starting = false; error = "Player is still starting. Please tap again."; return@launch }
-            val url = withContext(Dispatchers.IO) { try { Api.stream(t.id) } catch (e: Exception) { null } }
+            val url = withContext(Dispatchers.IO) { try { Api.stream(t.id) }
+                catch (e: CancellationException) { throw e }
+                catch (e: Throwable) { null } }
             if (gen != generation) return@launch // a newer tap superseded this one
             if (url.isNullOrBlank() || !(url.startsWith("http://") || url.startsWith("https://"))) {
                 // Bounded skip: never loop forever through a dead queue.
@@ -509,7 +520,8 @@ class PlayerState(context: Context) {
                 c.play(); starting = false // buffering spinner takes over via STATE_BUFFERING
                 try { onTrackStarted?.invoke(t) } catch (e: Exception) { }
                 preloadWindow(gen)
-            } catch (e: Exception) {
+            } catch (e: CancellationException) { throw e }
+            catch (e: Throwable) {
                 loading = false; starting = false
                 error = "This song could not play. Please try another song."
             }
@@ -576,7 +588,8 @@ class PlayerState(context: Context) {
                 index = firstNew; position = 0; pendingSeekMs = 0
                 if (shuffle) shuffleNext = pickShuffleNext()
                 startCurrent()
-            } catch (e: Exception) { loading = false }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Throwable) { loading = false }
             finally { smartExtending = false }
         }
     }
@@ -626,7 +639,9 @@ class PlayerState(context: Context) {
         loading = true
         scope.launch {
             val found = withContext(Dispatchers.IO) {
-                try { Api.search(artist) } catch (e: Exception) { emptyList() } }
+                try { Api.search(artist) }
+                catch (e: CancellationException) { throw e }
+                catch (e: Throwable) { emptyList() } }
             val fresh = found.filter { it.id != seed.id }.distinctBy { it.id }
                 .shuffled().take(24)
             if (fresh.isEmpty()) { loading = false
@@ -643,7 +658,9 @@ class PlayerState(context: Context) {
     fun download(t: Track) {
         if (!Cloud.canDownload) return
         scope.launch {
-            val url = withContext(Dispatchers.IO) { try { Api.stream(t.id) } catch (e: Exception) { null } }
+            val url = withContext(Dispatchers.IO) { try { Api.stream(t.id) }
+                catch (e: CancellationException) { throw e }
+                catch (e: Throwable) { null } }
             if (url.isNullOrBlank() || !(url.startsWith("http://") || url.startsWith("https://"))) {
                 error = "Download could not start."; return@launch }
             try {
@@ -697,6 +714,8 @@ fun loadPlaylists(ctx: Context, scope: String): List<Playlist> = try {
         Playlist(o.optString("id"), o.optString("name"), o.optString("description"),
         (0 until ta.length()).map { val t=ta.getJSONObject(it); Track(t.optString("id"),t.optString("title"),t.optString("artist"),t.optInt("duration"),t.optString("art")) },
         o.optLong("createdAt")) }
+        // Duplicate/blank ids crash LazyColumn keys on open; drop them.
+        .filter { it.id.isNotBlank() }.distinctBy { it.id }
 } catch (e: Throwable) { emptyList() }
 fun savePlaylists(ctx: Context, scope: String, list: List<Playlist>) {
     val arr=JSONArray(); list.forEach { p -> val ta=JSONArray(); p.tracks.forEach { ta.put(JSONObject().put("id",it.id).put("title",it.title).put("artist",it.artist).put("duration",it.duration).put("art",it.art)) }
@@ -846,6 +865,11 @@ fun saveSavedAlbums(ctx: Context, scope: String, list: List<Album>) {
  *  signed in at upgrade time (guest when signed out), then delete the
  *  unscoped copy so it can never leak into a later account. */
 fun migrateLegacyLibrary(ctx: Context, uid: String?) {
+    // Guarded here too (not only at the call site): a legacy value stored
+    // with a different type throws on getString and must not stop opening.
+    try { migrateLegacyLibraryInner(ctx, uid) } catch (e: Throwable) { }
+}
+private fun migrateLegacyLibraryInner(ctx: Context, uid: String?) {
     val prefs = ctx.getSharedPreferences("vibeify", 0)
     val scope = uid ?: "guest"; val e = prefs.edit(); var changed = false
     listOf("liked", "playlists", "recent", "searchHistory").forEach { key ->
@@ -1063,7 +1087,9 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
             else (listOf(a) + savedAlbums).take(100)
         saveSavedAlbums(ctx, libraryScope, savedAlbums)
     }
-    fun updatePlaylists(it: List<Playlist>) {
+    fun updatePlaylists(raw: List<Playlist>) {
+        // Duplicate ids crash LazyColumn keys; never let them into state.
+        val it = raw.filter { p -> p.id.isNotBlank() }.distinctBy { p -> p.id }
         // Playlist +6 for songs newly added (a bulk import is not a
         // per-song choice, so more than 20 at once records nothing);
         // removing a song from every playlist withdraws the signal.
@@ -1523,7 +1549,7 @@ object HomeCache {
     var searching by remember { mutableStateOf(false) }
     val ctx = LocalContext.current
     val historyKey = "searchHistory:$scope"
-    var history by remember(scope) { mutableStateOf((ctx.getSharedPreferences("vibeify",0).getString(historyKey,"") ?: "").split("\n").filter { it.isNotBlank() }) }
+    var history by remember(scope) { mutableStateOf(prefString(ctx, historyKey, "").split("\n").filter { it.isNotBlank() }) }
     val uiScope = rememberCoroutineScope()
     var searchJob by remember { mutableStateOf<Job?>(null) }
     var searchedFor by remember { mutableStateOf<String?>(null) }
@@ -1751,9 +1777,8 @@ object HomeCache {
     var renameText by remember { mutableStateOf("") }
     // Followed artists, stored per account scope on this device.
     var followed by remember(scope) { mutableStateOf(
-        (libCtx.getSharedPreferences("vibeify",0)
-            .getString("followedArtists:$scope", "") ?: "")
-            .split("\n").filter { it.isNotBlank() }) }
+        prefString(libCtx, "followedArtists:$scope", "")
+            .split("\n").filter { it.isNotBlank() }.distinct()) }
     fun toggleFollow(artist: String) {
         followed = if (artist in followed) followed - artist else followed + artist
         libCtx.getSharedPreferences("vibeify",0).edit()
@@ -1812,15 +1837,17 @@ object HomeCache {
         item {
             Box(Modifier.padding(horizontal=20.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Card).padding(18.dp)) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
-                    val photo = u?.photoUrl?.toString()
+                    // Cached profile while the session restores: never flash Guest/Log in.
+                    val restoring = u==null && (Cloud.cachedName!=null || Cloud.cachedEmail!=null)
+                    val photo = u?.photoUrl?.toString() ?: Cloud.cachedPhoto
                     if (!photo.isNullOrBlank()) Artwork(photo,Modifier.size(52.dp).clip(CircleShape))
                     else Box(Modifier.size(52.dp).clip(CircleShape).background(Cobalt),contentAlignment=Alignment.Center){ Icon(Icons.Default.Person,null,tint=Color.White) }
                     Spacer(Modifier.width(14.dp)); Column(Modifier.weight(1f)) {
-                        Text(u?.displayName?.ifBlank{null} ?: u?.email ?: "Guest listener",color=Ink,fontWeight=FontWeight.Black,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-                        Text(when { Cloud.isAdmin -> "Admin • cloud sync on"; u!=null && Cloud.pullDoneUid==u.uid -> "Cloud sync on"; u!=null -> "Syncing your library..."; else -> "Log in to sync your library" },color=Muted,fontSize=12.sp)
+                        Text(u?.displayName?.ifBlank{null} ?: u?.email ?: Cloud.cachedName ?: Cloud.cachedEmail ?: "Guest listener",color=Ink,fontWeight=FontWeight.Black,fontSize=17.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Text(when { Cloud.isAdmin -> "Admin • cloud sync on"; u!=null && Cloud.pullDoneUid==u.uid -> "Cloud sync on"; u!=null || restoring -> "Syncing your library..."; else -> "Log in to sync your library" },color=Muted,fontSize=12.sp)
                     }
-                    if (u==null) Button(onClick=onAuth,colors=ButtonDefaults.buttonColors(containerColor=Cobalt)){ Text("Log in") }
-                    else TextButton(onClick=onSignOut){ Text("Sign out") }
+                    if (u==null && !restoring) Button(onClick=onAuth,colors=ButtonDefaults.buttonColors(containerColor=Cobalt)){ Text("Log in") }
+                    else if (u!=null) TextButton(onClick=onSignOut){ Text("Sign out") }
                 }
             }
             Spacer(Modifier.height(14.dp))
@@ -2087,7 +2114,7 @@ object HomeCache {
                     Icon(Icons.Default.Lyrics, "Lyrics", tint = if (showLyrics) Accent else Color.White) }
             }
             if (showLyrics) {
-                LyricsView(t, player.position, player.playing, Modifier.weight(1f)) { player.seek(it) }
+                LyricsView(t, player.position, player.playing, player.loading, Modifier.weight(1f)) { player.seek(it) }
             } else {
                 // Small/short screens: artwork is capped to the space
                 // actually available (reserving room for title/artist) and
@@ -2267,10 +2294,10 @@ object HomeCache {
 // sit directly on the blurred artwork bleed. Big bold lines, word-by-word
 // light sweep slightly BEHIND the vocal (never ahead), the active line
 // locked to the vertical centre by auto-scroll, tap a line to seek.
-@Composable fun LyricsView(track: Track, position: Long, playing: Boolean, modifier: Modifier, onSeek: (Long) -> Unit) {
+@Composable fun LyricsView(track: Track, position: Long, playing: Boolean, loading: Boolean, modifier: Modifier, onSeek: (Long) -> Unit) {
     val lyricsCtx = LocalContext.current
     var style by remember { mutableStateOf(
-        lyricsCtx.getSharedPreferences("vibeify",0).getString("lyricsStyle","Sweep") ?: "Sweep") }
+        prefString(lyricsCtx, "lyricsStyle", "Sweep")) }
     var styleMenu by remember { mutableStateOf(false) }
     var result by remember(track.id) { mutableStateOf<Api.LyricsResult?>(null) }
     var offsetMs by remember(track.id) { mutableLongStateOf(0L) }
@@ -2280,10 +2307,24 @@ object HomeCache {
     // Smooth local clock: player position only ticks every 500ms, so
     // interpolate at ~30fps between ticks and re-anchor on each tick.
     var displayPos by remember(track.id) { mutableLongStateOf(position) }
-    LaunchedEffect(position) { if (kotlin.math.abs(position - displayPos) > 120) displayPos = position }
-    LaunchedEffect(playing, track.id) {
-        if (playing) { var last = System.currentTimeMillis()
-            while (true) { delay(33); val now = System.currentTimeMillis(); displayPos += now - last; last = now } }
+    // Anchor to the real player clock: interpolation may fill the 500ms
+    // poll gap but never run past the last real position + that gap, so
+    // buffering can never push the flash ahead of the vocal. A seek or a
+    // big drift re-anchors instantly; small drift eases back.
+    var anchorPos by remember(track.id) { mutableLongStateOf(position) }
+    var anchorAt by remember(track.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(position) {
+        if (kotlin.math.abs(position - displayPos) > 350) displayPos = position
+        anchorPos = position; anchorAt = System.currentTimeMillis()
+    }
+    // Freeze while buffering: the audio clock is stopped, so the flash
+    // must stop too instead of creeping ahead of the vocal.
+    LaunchedEffect(playing, loading, track.id) {
+        if (playing && !loading) { var last = System.currentTimeMillis()
+            while (true) { delay(33); val now = System.currentTimeMillis()
+                val cap = anchorPos + (now - anchorAt).coerceAtMost(600)
+                displayPos = maxOf(displayPos,
+                    minOf(displayPos + (now - last), cap)); last = now } }
     }
     // -100ms lead: the highlight trails the vocal slightly, never runs ahead.
     val effective = displayPos - 100 + offsetMs
@@ -2291,6 +2332,39 @@ object HomeCache {
         if (!synced) -1 else { var idx = -1
             for (i in lines.indices) { if (lines[i].timeMs <= effective) idx = i else break }; idx }
     }
+    // Natural sung span per line (same logic as the website): the flash
+    // follows the vocal pace, capped before the next line and capped in
+    // long instrumental gaps so words never crawl for 20 seconds.
+    val spans = remember(lines, synced) {
+        if (!synced) emptyList() else {
+            val paces = lines.indices.mapNotNull { i ->
+                val n = lines[i].text.split(Regex("\\s+")).filter { it.isNotBlank() }.size
+                val gap = (lines.getOrNull(i + 1)?.timeMs ?: lines[i].timeMs + 4500) - lines[i].timeMs
+                if (n >= 3 && gap in 1500..9000) gap.toFloat() / n else null
+            }.sorted()
+            val pace = if (paces.isEmpty()) 680f else
+                paces[paces.size / 2].coerceIn(450f, 950f)
+            lines.indices.map { i ->
+                val n = lines[i].text.split(Regex("\\s+")).filter { it.isNotBlank() }.size
+                val next = lines.getOrNull(i + 1)?.timeMs
+                val gap = if (next != null) next - lines[i].timeMs
+                    else maxOf(3500L, (n * pace).toLong())
+                val natural = maxOf(2400f, n * pace)
+                val cap = if (next != null) maxOf(150f, gap - 80f) else Float.MAX_VALUE
+                minOf(cap, maxOf(minOf(600f, cap),
+                    if (gap > natural * 1.9f) natural * 1.15f
+                    else minOf(gap - 120f, maxOf(natural, gap * 0.9f)))).toLong()
+            }
+        }
+    }
+    // Instrumental gap: after the line has sung out and the next line is
+    // far away, nothing flashes and no dots show - lines just rest dim.
+    val instrumental = synced && active >= 0 && run {
+        val end = lines[active].timeMs + (spans.getOrNull(active) ?: 4000L)
+        val next = lines.getOrNull(active + 1)?.timeMs
+        effective > end + 350 && (next == null || next - effective > 2200)
+    }
+    val flashLine = if (instrumental) -1 else active
     // Fresh scroll state per song, so a new track never opens mid-list.
     val listState = remember(track.id) { LazyListState() }
     var userScrollAt by remember(track.id) { mutableLongStateOf(0L) }
@@ -2303,35 +2377,39 @@ object HomeCache {
             if (it is DragInteraction.Start) userScrollAt = System.currentTimeMillis()
         }
     }
+    // Centre-lock: the flashing line must stay in the middle, never drift
+    // below it. The old scrollToItem(target, -desiredTop) double-counted
+    // the half-viewport content padding, so every line landed below
+    // centre. Now we measure the line's real offset and scroll BY the
+    // exact delta - padding semantics cannot skew it - and re-check while
+    // the line flashes, so wrapped/long lines, rotation and font scale
+    // are corrected continuously instead of drifting.
     LaunchedEffect(active, lines.size, synced) {
         if (!synced || lines.isEmpty()) return@LaunchedEffect
-        // Before the first line starts, centre the first line.
         val target = maxOf(active, 0)
-        // If the user just dragged, wait out the pause, then resume -
-        // re-checking in case they drag again while we wait.
         while (true) {
+            // Manual drag pauses auto-scroll briefly, then it resumes.
             val wait = 3500 - (System.currentTimeMillis() - userScrollAt)
-            if (userScrollAt == 0L || wait <= 0) break
-            delay(wait)
-        }
-        // Keep the active (flashing) line locked to the middle: offset by
-        // half the viewport minus half the line's measured height. Two
-        // passes: when the line is not yet visible its height is only a
-        // guess, which left wrapped lines sitting below centre; after the
-        // first scroll the real height is measured and corrected.
-        repeat(2) {
+            if (userScrollAt != 0L && wait > 0) { delay(wait); continue }
             val info = listState.layoutInfo
             val viewport = info.viewportSize.height
-            if (viewport <= 0) { delay(50); return@repeat }
+            if (viewport <= 0) { delay(50); continue }
             val item = info.visibleItemsInfo.firstOrNull { it.index == target }
-            val itemH = item?.size ?: 120
-            val desiredTop = viewport / 2 - itemH / 2
-            val cur = item?.offset
-            if (cur != null && kotlin.math.abs(cur - desiredTop) <= 2) return@LaunchedEffect
-            // Snap if far (seek / new song / first open), smooth if close.
-            if (cur == null || kotlin.math.abs(cur - desiredTop) > viewport)
-                listState.scrollToItem(target, -desiredTop)
-            else listState.animateScrollToItem(target, -desiredTop)
+            if (item == null) {
+                // Far away (seek / new song / first open): jump near, then
+                // the measured-delta pass below centres it exactly.
+                listState.scrollToItem(target)
+                delay(16); continue
+            }
+            val desiredTop = viewport / 2 - item.size / 2
+            val delta = item.offset - desiredTop
+            if (kotlin.math.abs(delta) > 2) {
+                if (kotlin.math.abs(delta) > viewport) listState.scrollBy(delta.toFloat())
+                else listState.animateScrollBy(delta.toFloat(),
+                    tween(480, easing = FastOutSlowInEasing))
+            }
+            // Keep guarding this line until the next one takes over.
+            delay(280)
         }
     }
     Box(modifier.fillMaxWidth()) {
@@ -2348,16 +2426,15 @@ object HomeCache {
                     contentPadding = PaddingValues(28.dp, if (synced) centrePad else 24.dp,
                         28.dp, if (synced) centrePad else 120.dp)) {
                     itemsIndexed(lines, key = { i, line -> "$i-${line.timeMs}" }) { i, line ->
-                        val dist = if (active < 0) 1 else kotlin.math.abs(i - active)
-                        val nextTime = lines.getOrNull(i + 1)?.timeMs
-                            ?: maxOf(line.timeMs + 4000, track.duration * 1000L)
-                        // Instrumental gap: empty space, same rhythm, no dots.
-                        if (synced && i > 0 && line.timeMs - lines[i - 1].timeMs > 8000)
-                            Spacer(Modifier.height(56.dp))
-                        LyricsLine(line.text, isActive = i == active, isPast = active >= 0 && i < active,
-                            distance = dist, style = style,
-                            progress = if (i == active && synced)
-                                ((effective - line.timeMs).toFloat() / maxOf(1L, nextTime - line.timeMs)).coerceIn(0f, 1f)
+                        // Distance from the centred line (scroll anchor),
+                        // even while an instrumental gap rests the flash.
+                        val dist = if (active < 0) i + 1 else kotlin.math.abs(i - active)
+                        LyricsLine(line.text, isActive = i == flashLine,
+                            isPast = active >= 0 && i < active,
+                            distance = dist, style = style, plain = !synced,
+                            progress = if (i == flashLine && synced)
+                                ((effective - line.timeMs).toFloat() /
+                                    maxOf(1L, spans.getOrNull(i) ?: 4000L)).coerceIn(0f, 1f)
                             else 0f) {
                             if (line.timeMs >= 0) { userScrollAt = 0; onSeek(line.timeMs) }
                         }
@@ -2403,59 +2480,71 @@ object HomeCache {
 }
 
 @Composable fun LyricsLine(text: String, isActive: Boolean, isPast: Boolean, distance: Int,
-    progress: Float, style: String = "Sweep", onTap: () -> Unit) {
-    // No scale animation: shrinking inactive lines made the block look
-    // uneven and shifted text while scrolling. Apple Music uses opacity
-    // and weight of colour only, so the layout never moves.
+    progress: Float, style: String = "Sweep", plain: Boolean = false, onTap: () -> Unit) {
+    // Apple Music focus: active line sharp and pure white, neighbours
+    // softly blurred and dimmer with distance. Alpha and blur animate
+    // between states, so a line becoming active (or finishing) cross-
+    // fades instead of snapping - that snap was the visible blink.
+    // No scale/weight change ever, so text never jitters or reflows and
+    // the centre-lock measurement stays true for wrapped long lines.
+    val lineAlpha by animateFloatAsState(
+        when { plain -> .88f; isActive -> 1f; isPast -> .30f; distance == 1 -> .55f; distance == 2 -> .42f; else -> .34f },
+        tween(420), label = "lyricAlpha")
+    val blurDp by animateFloatAsState(
+        when { plain || isActive -> 0f; distance == 1 -> 1.1f; distance == 2 -> 1.9f; else -> 2.6f },
+        tween(420), label = "lyricBlur")
     val words = remember(text) { text.split(Regex("\\s+")).filter { it.isNotBlank() } }
-    // Syllable-weighted word timing: vowel clusters + Devanagari matras,
-    // sweep covers ~90% of the line span, last word holds longer.
+    // Syllable-weighted word timing (website parity): vowel clusters +
+    // Devanagari matras, first word attack, last word holds 2.2x.
     val starts = remember(text) {
         fun weight(w: String): Float {
-            val vowels = Regex("[aeiouAEIOU]+").findAll(w).count()
-            val matras = w.count { it in '\u093E'..'\u094C' || it in '\u0902'..'\u0903' }
-            return maxOf(1, vowels + matras).toFloat() + w.length * 0.06f
+            val clean = w.filter { it.isLetterOrDigit() || it in '\u0900'..'\u097F' }
+            val vowels = Regex("[aeiouyAEIOUY]+").findAll(clean).count()
+            val matras = clean.count { it in '\u093E'..'\u094C' || it in '\u0902'..'\u0903' }
+            return 0.5f + (vowels + matras * 0.7f) * 0.45f +
+                kotlin.math.sqrt(clean.length.coerceAtLeast(1).toFloat()) * 0.16f
         }
-        val ws = words.mapIndexed { i, w -> weight(w) * if (i == words.lastIndex) 2.2f else 1f }
+        val ws = words.mapIndexed { i, w -> weight(w) *
+            (if (i == 0) 1.1f else 1f) * (if (i == words.lastIndex) 2.2f else 1f) }
         val total = ws.sum().coerceAtLeast(0.01f); var acc = 0f
-        ws.map { val s = acc / total * 0.9f; acc += it; s }
+        ws.map { val st = acc / total; acc += it; st }
     }
     val annotated = buildAnnotatedString {
         words.forEachIndexed { wi, word ->
             val start = starts.getOrElse(wi) { 0f }
-            val end = starts.getOrElse(wi + 1) { 0.9f }
-            // Word timing (starts/ends) is identical for every style;
-            // only colour and glow differ, so switching style can never
-            // move text or disturb the centred auto-scroll.
+            val end = starts.getOrElse(wi + 1) { 1f }
             val wordProgress = if (end > start)
                 ((progress - start) / (end - start)).coerceIn(0f, 1f) else 1f
-            val color = when {
-                !isActive -> Color.White.copy(alpha = when { isPast -> .28f; distance == 1 -> .52f; else -> .36f })
-                style == "Plain" -> Color.White // whole active line, no sweep
-                style == "Fill" -> Color.White.copy(alpha =
-                    if (progress >= end) 1f else .42f + .58f * wordProgress)
-                style == "Glow" -> when {
-                    progress >= end -> Color.White.copy(alpha = .85f)
-                    progress >= start -> Color.White
-                    else -> Color.White.copy(alpha = .30f) }
-                progress >= end -> Color.White // Sweep (default)
-                progress >= start -> Color.White // current word: pure bright
-                else -> Color.White.copy(alpha = .42f)
+            // Every style ramps alpha continuously with wordProgress and
+            // holds at 1 after the word - no colour snap at word end,
+            // no blink on the last word. Timing identical per style.
+            val alpha = when {
+                !isActive -> 1f // lineAlpha carries the dimming
+                style == "Plain" -> 1f
+                style == "Glow" -> .34f + .66f * wordProgress
+                else -> .42f + .58f * wordProgress // Sweep / Fill
             }
-            val glow = isActive && style != "Plain" && style != "Fill" &&
-                progress >= start && progress < end
-            withStyle(SpanStyle(color = color,
-                shadow = if (glow) Shadow(Color.White.copy(
-                    alpha = if (style == "Glow") .9f else .55f), Offset(0f, 0f),
+            val glowBase = if (style == "Glow") .9f else .5f
+            val glowAlpha = if (!isActive || style == "Plain" || style == "Fill") 0f else {
+                val span = (end - start).coerceAtLeast(.01f)
+                val fadeIn = ((progress - start) / (span * .25f)).coerceIn(0f, 1f)
+                val fadeOut = (1f - (progress - (end - span * .35f)) / (span * .85f)).coerceIn(0f, 1f)
+                glowBase * minOf(fadeIn, fadeOut)
+            }
+            withStyle(SpanStyle(color = Color.White.copy(alpha = alpha * lineAlpha),
+                shadow = if (glowAlpha > .01f) Shadow(Color.White.copy(
+                    alpha = glowAlpha), Offset(0f, 0f),
                     if (style == "Glow") 36f else 24f) else null)) {
                 append(word)
             }
             if (wi < words.lastIndex) append(" ")
         }
     }
-    Text(annotated, fontSize = 31.sp, fontWeight = FontWeight.Black, lineHeight = 39.sp,
-        letterSpacing = (-0.5).sp,
+    Text(annotated, fontSize = 31.sp, fontWeight = FontWeight.Black,
+        // Generous line height so Devanagari matras are never clipped.
+        lineHeight = 42.sp, letterSpacing = (-0.5).sp,
         modifier = Modifier.fillMaxWidth()
+            .then(if (blurDp > 0.05f) Modifier.blur(blurDp.dp) else Modifier)
             .clickable { onTap() }
             .padding(vertical = 12.dp))
 }
