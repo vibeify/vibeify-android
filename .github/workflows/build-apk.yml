@@ -9,11 +9,11 @@ concurrency:
   group: android-${{ github.ref }}
   cancel-in-progress: true
 env:
-  GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true -Dorg.gradle.caching=true -Dorg.gradle.workers.max=4 -Dkotlin.incremental=true -Xmx4g
+  GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true -Dorg.gradle.caching=true -Dorg.gradle.workers.max=2 -Xmx6g -Dkotlin.daemon.jvm.options=-Xmx4g
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
       KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
@@ -34,32 +34,36 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-            ~/.konan
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle.properties', '**/libs.versions.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
-      - name: Decode keystore
+            ~/.android/build-cache
+            app/build/intermediates
+          key: android-${{ hashFiles('**/*.gradle*', '**/gradle.properties') }}
+          restore-keys: android-
+      - name: Restore release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           test -n "$KEYSTORE_BASE64"
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/vibeify-release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/vibeify-release.jks"
+          test -s "$RUNNER_TEMP/vibeify-release.jks"
           echo "KEYSTORE_FILE=$RUNNER_TEMP/vibeify-release.jks" >> "$GITHUB_ENV"
       - name: Build signed release APK
-        run: gradle assembleRelease --parallel --build-cache --max-workers=4 --no-daemon --stacktrace -x lint -x test
-      - name: Verify APK
+        run: gradle --no-daemon --parallel --build-cache --max-workers=2 :app:assembleRelease
+      - name: Verify APK version and signer
         run: |
-          ls -lh app/build/outputs/apk/release/
-          cp app/build/outputs/apk/release/app-release.apk VIBEIFY.apk
-          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)
-          "$AAPT" dump badging VIBEIFY.apk | head -5
-          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs VIBEIFY.apk | grep -E "SHA-1|SHA-256"
+          APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -print -quit)
+          test -n "$APK"
+          cp "$APK" VIBEIFY.apk
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -1)
+          "$AAPT" dump badging VIBEIFY.apk | grep -E "package:|application-label:"
+          "$AAPT" dump badging VIBEIFY.apk | grep -q "versionCode='24'"
+          "$AAPT" dump badging VIBEIFY.apk | grep -q "versionName='5.9'"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          "$APKSIGNER" verify --verbose --print-certs VIBEIFY.apk | tee signer.txt
+          grep -q 'CN=VIBEIFY' signer.txt
+          sha256sum VIBEIFY.apk
       - uses: actions/upload-artifact@v4
         with:
           name: VIBEIFY-APK
           path: VIBEIFY.apk
-          retention-days: 14
-          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
