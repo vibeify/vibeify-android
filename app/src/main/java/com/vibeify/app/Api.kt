@@ -67,7 +67,8 @@ data class ItunesTrack(val trackName: String? = null, val artistName: String? = 
 data class DeezerResponse(val data: List<DeezerTrack>? = null)
 data class DeezerTrack(val title: String? = null, val duration: Int? = null, val preview: String? = null,
     val artist: DeezerArtist? = null, val album: DeezerAlbum? = null)
-data class DeezerArtist(val name: String? = null)
+data class DeezerArtist(val name: String? = null, val picture_big: String? = null, val picture_medium: String? = null)
+data class DeezerArtistResponse(val data: List<DeezerArtist>? = null)
 data class DeezerAlbum(val cover_big: String? = null, val cover_medium: String? = null)
 interface ItunesApi {
     @GET("search") suspend fun search(@Query("term") term: String, @Query("media") media: String,
@@ -77,6 +78,18 @@ interface DeezerApi {
     @GET("search") suspend fun search(@Query("q") q: String, @Query("limit") limit: Int,
         @Query("index") index: Int): DeezerResponse
     @GET("chart/0/tracks") suspend fun chart(@Query("limit") limit: Int): DeezerResponse
+    @GET("search/artist") suspend fun searchArtist(@Query("q") q: String,
+        @Query("limit") limit: Int): DeezerArtistResponse
+}
+data class AudiusResponse(val data: List<AudiusTrack>? = null)
+data class AudiusTrack(val title: String? = null, val duration: Int? = null,
+    val user: AudiusUser? = null, val artwork: AudiusArt? = null)
+data class AudiusUser(val name: String? = null)
+data class AudiusArt(@com.google.gson.annotations.SerializedName("480x480") val big: String? = null,
+    @com.google.gson.annotations.SerializedName("150x150") val small: String? = null)
+interface AudiusApi {
+    @GET("v1/tracks/search") suspend fun search(@Query("query") q: String,
+        @Query("app_name") app: String): AudiusResponse
 }
 interface VersionApi { @GET("version.json") suspend fun get(): VersionInfo }
 
@@ -99,6 +112,20 @@ object Api {
     val version: VersionApi = make("https://vibeify.github.io/", VersionApi::class.java)
     val itunes: ItunesApi = make("https://itunes.apple.com/", ItunesApi::class.java)
     val deezer: DeezerApi = make("https://api.deezer.com/", DeezerApi::class.java)
+    val audius: AudiusApi = make("https://discoveryprovider.audius.co/", AudiusApi::class.java)
+    private val artistImageCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Real artist photo from Deezer (exact-name match only); never a song poster. */
+    suspend fun artistImage(name: String): String? {
+        val key = name.trim().lowercase(); if (key.isBlank()) return null
+        artistImageCache[key]?.let { return it.ifBlank { null } }
+        val url = try {
+            deezer.searchArtist(name.trim(), 5).data.orEmpty()
+                .firstOrNull { it.name?.trim().equals(name.trim(), true) }
+                ?.let { it.picture_big ?: it.picture_medium }
+                ?.takeIf { it.startsWith("https://") && !it.contains("/artist//") }
+        } catch (e: Throwable) { null }
+        artistImageCache[key] = url.orEmpty(); return url
+    }
 
     // Gson can inject nulls into non-null Kotlin fields when the API omits a
     // field; sanitise every track so UI/player code can never NPE on a tap.
@@ -188,7 +215,7 @@ object Api {
     }
     private val previews = mutableMapOf<String, String>()
 
-    /** iTunes + Deezer merged catalog; either failing never empties Saavn. */
+    /** iTunes + Deezer + Audius merged catalog — discovery sources. */
     private suspend fun catalogSearch(q: String, page: Int = 0): List<Track> {
         val itunesP = ioScope.async {
             if (page > 0) emptyList() else try {
@@ -215,7 +242,17 @@ object Api {
                     }
             } catch (e: CancellationException) { throw e } catch (e: Throwable) { emptyList() }
         }
-        return (itunesP.await() + deezerP.await()).map { it.safe() }
+        val audiusP = ioScope.async {
+            if (page > 0) emptyList() else try {
+                audius.search(q, "VIBEIFY").data.orEmpty()
+                    .filter { !it.title.isNullOrBlank() && !it.user?.name.isNullOrBlank() }
+                    .take(25)
+                    .map { r -> Track(extId(r.title!!.trim(), r.user!!.name!!.trim()),
+                        r.title.trim(), r.user.name.trim(), r.duration ?: 0,
+                        r.artwork?.big ?: r.artwork?.small, null, "audius", null) }
+            } catch (e: CancellationException) { throw e } catch (e: Throwable) { emptyList() }
+        }
+        return (itunesP.await() + deezerP.await() + audiusP.await()).map { it.safe() }
     }
 
     /** Paginated catalog page for infinite scroll (Deezer index). */
@@ -226,6 +263,25 @@ object Api {
             .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
     }
 
+    /** Artist discography: big iTunes+Deezer+Audius pool, paginated. */
+    suspend fun artistTracks(name: String, page: Int = 0): List<Track> {
+        val q = name.trim().take(120)
+        if (q.isBlank()) return emptyList()
+        val pools = if (page == 0) listOf(
+            catalogSearch(q), catalogSearch("best of $q"),
+            catalogSearch("$q songs"), catalogSearch(q, 1), catalogSearch(q, 2)
+        ) else listOf(
+            catalogSearch(q, page + 2),
+            catalogSearch("$q " + listOf("hits","romantic","new","old","songs")[page % 5], page)
+        )
+        val want = q.lowercase()
+        val all = pools.flatten()
+            .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
+        val mine = all.filter { t -> t.artist.split(",", "&").any {
+            val c = it.trim().lowercase(); c == want || c.contains(want) || want.contains(c) } }
+        return (if (mine.size >= 8) mine else all).take(300)
+    }
+
     suspend fun search(rawQuery: String): List<Track> {
         // Validate + bound input before it reaches the network.
         val q = rawQuery.trim().replace(Regex("\\s+"), " ").take(120)
@@ -234,13 +290,14 @@ object Api {
         searchCache.get(key, 10 * 60 * 1000L)?.let { return it }
         val deferred = synchronized(inFlight) {
             inFlight.getOrPut(key) { ioScope.async {
-                // Saavn + free iTunes/Deezer catalogs in parallel: far
-                // more songs per row/search than Saavn alone returns.
-                val catalogP = async { catalogSearch(q) }
-                val saavnTracks = withRetry("search") {
-                    saavn.search(q).tracks.orEmpty().map { it.safe() }.filter { it.id.isNotBlank() }
-                } ?: emptyList()
-                val r = (saavnTracks + catalogP.await())
+                // Recommendation/discovery: iTunes + Deezer ONLY
+                // (Krishna, 2026-12-26). Saavn resolves streams only.
+                var pool = catalogSearch(q)
+                if (pool.size < 14) {
+                    pool = pool + catalogSearch("best of $q") +
+                        catalogSearch("$q songs") + catalogSearch(q, 1)
+                }
+                val r = pool
                     .distinctBy { it.id }
                     .distinctBy { it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
                     .take(150)
@@ -265,7 +322,10 @@ object Api {
             val meta = parseExtId(id)
             if (meta != null) {
                 for (q in listOf("${meta.first} ${meta.second}", meta.first)) {
-                    val found = search(q).firstOrNull { !it.id.startsWith("ext1.") }
+                    val found = try {
+                        saavn.search(q).tracks.orEmpty().map { it.safe() }
+                            .firstOrNull { it.id.isNotBlank() }
+                    } catch (e: Throwable) { null }
                     if (found != null) stream(found.id)?.let { return it }
                 }
             }

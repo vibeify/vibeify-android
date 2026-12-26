@@ -747,7 +747,26 @@ object Recommend {
             if (r.explore) explorePicked++
             return true
         }
-        for (r in sorted) { if (picked.size >= count) break; tryPick(r, true, true) }
+        // MMR ranking: greedy relevance minus redundancy (same artist /
+        // language / mood / artwork as already picked), lambda 0.82.
+        val pool = sorted.take(maxOf(count * 6, 60)).toMutableList()
+        while (picked.size < count && pool.isNotEmpty()) {
+            var bestIdx = 0; var bestVal = Double.NEGATIVE_INFINITY
+            pool.forEachIndexed { i, r ->
+                var red = 0.0
+                for (x in picked) {
+                    if (leadKey(x.track) == leadKey(r.track)) red += 26.0
+                    if (detectLanguage(x.track) == detectLanguage(r.track)) red += 4.0
+                    if (detectMoods(r.track).any { it in detectMoods(x.track) }) red += 5.0
+                    if (r.track.art.isNotEmpty() && x.track.art == r.track.art) red += 18.0
+                }
+                if (picked.isNotEmpty()) red = minOf(60.0, red / kotlin.math.sqrt(picked.size.toDouble()))
+                val v = 0.82 * scoreOf(r) - 0.18 * red * 2.2
+                if (v > bestVal) { bestVal = v; bestIdx = i }
+            }
+            val r = pool.removeAt(bestIdx)
+            tryPick(r, true, true)
+        }
         // Fill gaps ignoring the mix, then (last resort) the artist cap,
         // so a row never comes back thin when candidates exist.
         for (r in sorted) { if (picked.size >= count) break; tryPick(r, false, true) }

@@ -883,6 +883,67 @@ private fun migrateLegacyLibraryInner(ctx: Context, uid: String?) {
 }
 fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02d".format(s / 60, s % 60) }
 
+
+/** Artist page: big discography pool + infinite load-more + albums. */
+@Composable fun ArtistDialog(player: PlayerState, artist: String, onClose: () -> Unit) {
+    var tracks by remember(artist) { mutableStateOf<List<Track>>(emptyList()) }
+    var loading by remember(artist) { mutableStateOf(true) }
+    var loadingMore by remember(artist) { mutableStateOf(false) }
+    var page by remember(artist) { mutableIntStateOf(0) }
+    var hasMore by remember(artist) { mutableStateOf(true) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(artist) {
+        tracks = withContext(Dispatchers.IO) {
+            try { Api.artistTracks(artist, 0) } catch (e: Throwable) { emptyList() } }
+        loading = false; hasMore = tracks.size >= 20
+    }
+    fun loadMore() {
+        if (loading || loadingMore || !hasMore) return
+        loadingMore = true
+        scope.launch {
+            val next = page + 1
+            val more = withContext(Dispatchers.IO) {
+                try { Api.artistTracks(artist, next) } catch (e: Throwable) { emptyList() } }
+            val merged = (tracks + more).distinctBy {
+                it.title.lowercase().trim() + "|" + it.artist.lowercase().substringBefore(",").trim() }
+            if (merged.size == tracks.size || more.size < 10 || next >= 8) hasMore = false
+            tracks = merged; page = next; loadingMore = false
+        }
+    }
+    val albums = remember(tracks) { deriveAlbums(tracks) }
+    AlertDialog(onDismissRequest = onClose, title = { Row(verticalAlignment = Alignment.CenterVertically) {
+            ArtistAvatar(artist, Modifier.size(48.dp)); Spacer(Modifier.width(12.dp))
+            Text(artist, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
+        text = { Column {
+            Text(if (loading) "Loading songs…" else "${tracks.size} songs" +
+                if (albums.isNotEmpty()) " • ${albums.size} albums" else "",
+                color = Muted, fontSize = 13.sp)
+            Spacer(Modifier.height(10.dp))
+            if (loading) CircularProgressIndicator(color = Accent)
+            LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                itemsIndexed(tracks, key = { i, tr -> tr.id + "#" + i }) { i, tr ->
+                    Row(Modifier.fillMaxWidth()
+                        .clickable { player.play(tracks, i); onClose() }
+                        .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Artwork(tr.art, Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)))
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(tr.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(tr.artist, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp) }
+                        Text(fmt(tr.duration * 1000L), color = Muted, fontSize = 12.sp)
+                    }
+                    if (i >= tracks.size - 5 && hasMore) LaunchedEffect(i, page) { loadMore() }
+                }
+                if (hasMore && tracks.isNotEmpty()) item {
+                    TextButton(onClick = { loadMore() }, Modifier.fillMaxWidth()) {
+                        Text(if (loadingMore) "Loading more songs…" else "Load more songs") } }
+            }
+        } },
+        confirmButton = { TextButton(onClick = {
+            if (tracks.isNotEmpty()) player.play(tracks, 0); onClose() }) { Text("Play") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("Close") } })
+}
+
 /**
  * Artwork with a placeholder while loading and on error, so lists never
  * show blank holes. Coil sizes the request to the layout size, serves
@@ -890,6 +951,19 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
  * Decorative by default (title/artist text sits beside it); pass a
  * description only where the image itself carries meaning.
  */
+@Composable fun ArtistAvatar(artist: String, modifier: Modifier) {
+    var url by remember(artist) { mutableStateOf<String?>(null) }
+    LaunchedEffect(artist) {
+        url = withContext(Dispatchers.IO) {
+            try { Api.artistImage(artist) } catch (e: Throwable) { null } } }
+    if (!url.isNullOrBlank()) Artwork(url!!, modifier.clip(CircleShape), artist)
+    else Box(modifier.clip(CircleShape)
+        .background(Brush.linearGradient(listOf(Cobalt, Color(0xFF10182E)))),
+        contentAlignment = Alignment.Center) {
+        Text(artist.trim().take(1).uppercase().ifBlank { "V" },
+            color = Color.White, fontWeight = FontWeight.Black, fontSize = 22.sp) }
+}
+
 @Composable fun Artwork(url: String, modifier: Modifier, description: String? = null) {
     AsyncImage(url, description, modifier, contentScale = ContentScale.Crop,
         placeholder = painterResource(R.drawable.artwork_placeholder),
@@ -1165,14 +1239,14 @@ fun fmt(ms: Long): String { val s = (ms / 1000).coerceAtLeast(0); return "%d:%02
                 }
             }
             if (player.current != null) MiniPlayer(player, liked, { toggleLike(it) }) { showPlayer = true }
-            NavigationBar(containerColor = Card) {
+            NavigationBar(containerColor = Bg, tonalElevation = 0.dp) {
                 listOf("Home" to Icons.Default.Home, "Search" to Icons.Default.Search,
                     "Discover" to Icons.Default.Explore, "Library" to Icons.Default.LibraryMusic)
                     .forEachIndexed { i, (label, icon) ->
                         NavigationBarItem(selected = tab == i, onClick = { tab = i },
                             icon = { Icon(icon, label) }, label = { Text(label) },
                             colors = NavigationBarItemDefaults.colors(selectedIconColor = Color.White,
-                                selectedTextColor = Color.White, indicatorColor = Cobalt, unselectedIconColor = Muted, unselectedTextColor = Muted))
+                                selectedTextColor = Color.White, indicatorColor = Cobalt.copy(alpha = .85f), unselectedIconColor = Muted, unselectedTextColor = Muted))
                     }
             }
         }
@@ -1264,6 +1338,7 @@ object HomeCache {
     var sections by remember { mutableStateOf(HomeCache.sections) }
     var loading by remember { mutableStateOf(HomeCache.sections.isEmpty()) }
     var retry by remember { mutableIntStateOf(0) }
+    var selectedArtist by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(retry) {
         if (retry == 0 && HomeCache.sections.isNotEmpty() &&
             System.currentTimeMillis() - HomeCache.fetchedAt < HomeCache.TTL_MS) {
@@ -1345,7 +1420,9 @@ object HomeCache {
         item { Header() }
         item {
             Box(Modifier.padding(20.dp, 8.dp).fillMaxWidth().clip(RoundedCornerShape(28.dp))
-                .background(Brush.linearGradient(listOf(Cobalt, Color(0xFF10182E)))).padding(24.dp)) {
+                .background(Brush.linearGradient(listOf(Cobalt, Color(0xFF10182E))))
+                .border(1.dp, Color.White.copy(alpha = .12f), RoundedCornerShape(28.dp))
+                .padding(24.dp)) {
                 Column {
                     Text("Feel the music.", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Black)
                     Text("Millions of songs, synced lyrics and a player that feels alive.", color = Color(0xFFD6E2FF))
@@ -1441,10 +1518,9 @@ object HomeCache {
                     Column(Modifier.width(92.dp)
                         .semantics(mergeDescendants = true) { role = Role.Button
                             contentDescription = "Play songs by $artist" }
-                        .clickable { player.play(tracks, 0) },
+                        .clickable { selectedArtist = artist },
                         horizontalAlignment = Alignment.CenterHorizontally) {
-                        Artwork(tracks.first().art,
-                            Modifier.size(84.dp).clip(CircleShape))
+                        ArtistAvatar(artist, Modifier.size(84.dp))
                         Spacer(Modifier.height(6.dp))
                         Text(artist, color = Ink, maxLines = 1,
                             overflow = TextOverflow.Ellipsis, fontSize = 12.sp,
@@ -1463,6 +1539,7 @@ object HomeCache {
             item { TrackRow(recommended, player) } }
         item { Spacer(Modifier.height(24.dp)) }
     }
+    selectedArtist?.let { ArtistDialog(player, it) { selectedArtist = null } }
 }
 
 @Composable fun SkeletonRows() {
@@ -1490,7 +1567,9 @@ object HomeCache {
                 .semantics(mergeDescendants = true) { role = Role.Button
                     contentDescription = "Play ${t.title} by ${t.artist}" }
                 .clickable { player.play(tracks, i) }) {
-                Artwork(t.art, Modifier.size(150.dp).clip(RoundedCornerShape(18.dp)))
+                Artwork(t.art, Modifier.size(150.dp).shadow(10.dp, RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(18.dp))
+                    .border(1.dp, Color.White.copy(alpha = .07f), RoundedCornerShape(18.dp)))
                 Spacer(Modifier.height(8.dp))
                 Text(t.title, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 Text(t.artist, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
@@ -1555,6 +1634,7 @@ object HomeCache {
     var searchedFor by remember { mutableStateOf<String?>(null) }
     var filter by remember { mutableStateOf("All") }
     var selectedAlbum by remember { mutableStateOf<Album?>(null) }
+    var selectedArtist by remember { mutableStateOf<String?>(null) }
     var apiDown by remember { mutableStateOf(false) }
     // One cancellable job per query: typing a new query cancels the
     // in-flight request instead of letting stale results land later.
@@ -1677,9 +1757,9 @@ object HomeCache {
                         .sortedByDescending { it.value.size }
                     LazyColumn(Modifier.fillMaxSize()) {
                         items(byArtist, key = { it.key }) { (artist, tracks) ->
-                            Row(Modifier.fillMaxWidth().clickable { player.play(tracks, 0) }
+                            Row(Modifier.fillMaxWidth().clickable { selectedArtist = artist }
                                 .padding(20.dp, 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Artwork(tracks.first().art, Modifier.size(52.dp).clip(CircleShape))
+                                ArtistAvatar(artist, Modifier.size(52.dp))
                                 Spacer(Modifier.width(12.dp))
                                 Column { Text(artist, color = Ink, fontWeight = FontWeight.Bold,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1718,6 +1798,7 @@ object HomeCache {
             onToggleSave = { onToggleAlbum(album) },
             onClose = { selectedAlbum = null })
     }
+    selectedArtist?.let { ArtistDialog(player, it) { selectedArtist = null } }
 }
 
 @Composable fun DiscoverScreen(player: PlayerState) {
@@ -1938,8 +2019,8 @@ object HomeCache {
             item { SectionTitle("Artists") }
             items(libraryArtists, key = { "artist#" + it.key }) { (artist, tracks) ->
                 Row(Modifier.fillMaxWidth().padding(20.dp,8.dp),verticalAlignment=Alignment.CenterVertically){
-                    Artwork(tracks.first().art,Modifier.size(48.dp).clip(CircleShape)
-                        .clickable{ player.play(tracks.distinctBy{it.id},0) })
+                    Box(Modifier.clickable{ player.play(tracks.distinctBy{it.id},0) }) {
+                        ArtistAvatar(artist, Modifier.size(48.dp)) }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f).clickable{ player.play(tracks.distinctBy{it.id},0) }){
                         Text(artist,color=Ink,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
@@ -2047,7 +2128,8 @@ object HomeCache {
 @Composable fun MiniPlayer(player: PlayerState, liked: List<Track>, onLike: (Track) -> Unit, onOpen: () -> Unit) {
     val t = player.current ?: return
     Box(Modifier.padding(12.dp, 6.dp).fillMaxWidth().clip(RoundedCornerShape(20.dp))
-        .background(Brush.horizontalGradient(listOf(Cobalt, Color(0xFF1E2A4A))))
+        .background(Brush.horizontalGradient(listOf(Color(0xFF2A2D2A), Color(0xFF1B1D1B))))
+        .border(1.dp, Color.White.copy(alpha = .10f), RoundedCornerShape(20.dp))
         .pointerInput(t.id) { var drag = 0f
             detectHorizontalDragGestures(onDragEnd = {
                 if (drag < -90) player.next() else if (drag > 90) player.prev(); drag = 0f
@@ -2093,8 +2175,10 @@ object HomeCache {
     Box(Modifier.fillMaxSize().background(Color(0xFF171817)).statusBarsPadding().navigationBarsPadding()) {
         // Apple Music style: in lyrics mode the artwork bleeds across the
         // whole screen behind the words - no card, no box, no border.
-        if (showLyrics) AsyncImage(t.art, null, Modifier.fillMaxSize(),
-            contentScale = ContentScale.Crop, alpha = .38f)
+        if (showLyrics) AsyncImage(t.art, null,
+            Modifier.fillMaxSize().graphicsLayer(scaleX = 1.25f, scaleY = 1.25f)
+                .blur(56.dp),
+            contentScale = ContentScale.Crop, alpha = .5f)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
             if (showLyrics) listOf(Color.Black.copy(alpha = .62f), Color.Black.copy(alpha = .82f), Color(0xFF171817).copy(alpha = .96f))
             else listOf(Cobalt.copy(alpha = .55f), Color(0xFF10182E), Color(0xFF171817)))))
@@ -2144,10 +2228,7 @@ object HomeCache {
                                     .semantics { contentDescription = "Album artwork. Swipe left for next song, right for previous." },
                                 contentScale = ContentScale.Crop)
                         }
-                        Spacer(Modifier.height(10.dp))
-                        Text("Swipe artwork to change song", color = Color(0xFFB8BDB8).copy(alpha = .75f), fontSize = 12.sp,
-                            modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                        Spacer(Modifier.height(16.dp))
+                        Spacer(Modifier.height(22.dp))
                         Text(t.title, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Black,
                             maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
                         Text(t.artist, color = Color(0xFFB8BDB8), fontSize = 16.sp, maxLines = 1,
@@ -2298,7 +2379,6 @@ object HomeCache {
     val lyricsCtx = LocalContext.current
     var style by remember { mutableStateOf(
         prefString(lyricsCtx, "lyricsStyle", "Sweep")) }
-    var styleMenu by remember { mutableStateOf(false) }
     var result by remember(track.id) { mutableStateOf<Api.LyricsResult?>(null) }
     var offsetMs by remember(track.id) { mutableLongStateOf(0L) }
     LaunchedEffect(track.id) { result = try { withContext(Dispatchers.IO) { Api.lyrics(track) } } catch (e: Exception) { Api.LyricsResult() } }
@@ -2389,7 +2469,7 @@ object HomeCache {
         val target = maxOf(active, 0)
         while (true) {
             // Manual drag pauses auto-scroll briefly, then it resumes.
-            val wait = 3500 - (System.currentTimeMillis() - userScrollAt)
+            val wait = 1800 - (System.currentTimeMillis() - userScrollAt)
             if (userScrollAt != 0L && wait > 0) { delay(wait); continue }
             val info = listState.layoutInfo
             val viewport = info.viewportSize.height
@@ -2401,15 +2481,24 @@ object HomeCache {
                 listState.scrollToItem(target)
                 delay(16); continue
             }
-            val desiredTop = viewport / 2 - item.size / 2
-            val delta = item.offset - desiredTop
-            if (kotlin.math.abs(delta) > 2) {
-                if (kotlin.math.abs(delta) > viewport) listState.scrollBy(delta.toFloat())
-                else listState.animateScrollBy(delta.toFloat(),
-                    tween(480, easing = FastOutSlowInEasing))
+            // EXACT MIDDLE, coordinate-consistent: item.offset and the
+            // viewport start/end offsets share one coordinate space that
+            // already includes the half-viewport content padding. The old
+            // code compared item.offset against viewportHeight/2, mixing
+            // two spaces, so every correction landed the line below the
+            // middle and it kept sinking. Centre vs centre cannot drift.
+            val viewportCentre =
+                (info.viewportStartOffset + info.viewportEndOffset) / 2f
+            val itemCentre = item.offset + item.size / 2f
+            val delta = itemCentre - viewportCentre
+            if (kotlin.math.abs(delta) > 1f) {
+                if (kotlin.math.abs(delta) > viewport) listState.scrollBy(delta)
+                else listState.animateScrollBy(delta,
+                    tween(420, easing = FastOutSlowInEasing))
             }
-            // Keep guarding this line until the next one takes over.
-            delay(280)
+            // Keep guarding this line until the next one takes over:
+            // re-measure right after each correction, never let it sink.
+            delay(120)
         }
     }
     Box(modifier.fillMaxWidth()) {
@@ -2453,27 +2542,6 @@ object HomeCache {
                     .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .55f), Color.Transparent))))
                 Box(Modifier.fillMaxWidth().height(64.dp).align(Alignment.BottomCenter)
                     .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .55f)))))
-                Box(Modifier.align(Alignment.TopStart).padding(12.dp, 4.dp)) {
-                    TextButton(onClick = { styleMenu = true },
-                        modifier = Modifier.clip(RoundedCornerShape(50))
-                            .background(Color.White.copy(alpha = .10f))) {
-                        Icon(Icons.Default.AutoAwesome, null, tint = Accent,
-                            modifier = Modifier.size(16.dp))
-                        Text(" $style", color = Accent, fontSize = 12.sp) }
-                    DropdownMenu(styleMenu, { styleMenu = false }) {
-                        listOf("Sweep", "Fill", "Glow", "Plain").forEach { name ->
-                            DropdownMenuItem(text = { Text(name) }, onClick = {
-                                style = name; styleMenu = false
-                                lyricsCtx.getSharedPreferences("vibeify",0).edit()
-                                    .putString("lyricsStyle", name).apply() })
-                        }
-                    }
-                }
-                if (synced) Row(Modifier.align(Alignment.TopEnd).padding(12.dp, 4.dp)
-                    .clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = .10f))) {
-                    TextButton(onClick = { offsetMs -= 250 }) { Text("-0.25s", color = Accent, fontSize = 12.sp) }
-                    TextButton(onClick = { offsetMs += 250 }) { Text("+0.25s", color = Accent, fontSize = 12.sp) }
-                }
             }
         }
     }
@@ -2490,9 +2558,8 @@ object HomeCache {
     val lineAlpha by animateFloatAsState(
         when { plain -> .88f; isActive -> 1f; isPast -> .30f; distance == 1 -> .55f; distance == 2 -> .42f; else -> .34f },
         tween(420), label = "lyricAlpha")
-    val blurDp by animateFloatAsState(
-        when { plain || isActive -> 0f; distance == 1 -> 1.1f; distance == 2 -> 1.9f; else -> 2.6f },
-        tween(420), label = "lyricBlur")
+    // No blur: per-line blur was expensive (scroll jank) and made the
+    // words look mushy/amateur. Apple-style alpha hierarchy only.
     val words = remember(text) { text.split(Regex("\\s+")).filter { it.isNotBlank() } }
     // Syllable-weighted word timing (website parity): vowel clusters +
     // Devanagari matras, first word attack, last word holds 2.2x.
@@ -2524,17 +2591,9 @@ object HomeCache {
                 style == "Glow" -> .34f + .66f * wordProgress
                 else -> .42f + .58f * wordProgress // Sweep / Fill
             }
-            val glowBase = if (style == "Glow") .9f else .5f
-            val glowAlpha = if (!isActive || style == "Plain" || style == "Fill") 0f else {
-                val span = (end - start).coerceAtLeast(.01f)
-                val fadeIn = ((progress - start) / (span * .25f)).coerceIn(0f, 1f)
-                val fadeOut = (1f - (progress - (end - span * .35f)) / (span * .85f)).coerceIn(0f, 1f)
-                glowBase * minOf(fadeIn, fadeOut)
-            }
-            withStyle(SpanStyle(color = Color.White.copy(alpha = alpha * lineAlpha),
-                shadow = if (glowAlpha > .01f) Shadow(Color.White.copy(
-                    alpha = glowAlpha), Offset(0f, 0f),
-                    if (style == "Glow") 36f else 24f) else null)) {
+            // No per-word shadow either: it repainted every word every
+            // frame. Clean white sweep, sung words hold at full alpha.
+            withStyle(SpanStyle(color = Color.White.copy(alpha = alpha * lineAlpha))) {
                 append(word)
             }
             if (wi < words.lastIndex) append(" ")
@@ -2544,7 +2603,6 @@ object HomeCache {
         // Generous line height so Devanagari matras are never clipped.
         lineHeight = 42.sp, letterSpacing = (-0.5).sp,
         modifier = Modifier.fillMaxWidth()
-            .then(if (blurDp > 0.05f) Modifier.blur(blurDp.dp) else Modifier)
             .clickable { onTap() }
             .padding(vertical = 12.dp))
 }
