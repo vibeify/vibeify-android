@@ -59,6 +59,17 @@ jobs:
               assert n3
           open(p, 'w').write(s)
           print(s)
+          gp = 'gradle.properties'
+          g = open(gp).read() if os.path.exists(gp) else ''
+          g = re.sub(r'org\.gradle\.jvmargs=.*', 'org.gradle.jvmargs=-Xmx6144m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8', g)
+          if 'org.gradle.jvmargs=' not in g:
+              g += '\norg.gradle.jvmargs=-Xmx6144m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8\n'
+          g = re.sub(r'kotlin\.daemon\.jvmargs=.*', 'kotlin.daemon.jvmargs=-Xmx2048m', g)
+          g = re.sub(r'org\.gradle\.workers\.max=.*', 'org.gradle.workers.max=1', g)
+          open(gp, 'w').write(g)
+          print(g)
+          if not os.path.exists('app/proguard-rules.pro'):
+              open('app/proguard-rules.pro', 'w').write('# VIBEIFY release rules\n')
           PY
           git status --short
       - uses: actions/setup-java@v4
@@ -78,8 +89,9 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          GRADLE_OPTS: -Xmx6144m
         run: |
-          gradle --no-daemon :app:assembleRelease
+          gradle --no-daemon --max-workers=1 -Dorg.gradle.jvmargs=-Xmx6144m :app:assembleRelease
           cp app/build/outputs/apk/release/app-release.apk /tmp/VIBEIFY.apk
           ls -lh /tmp/VIBEIFY.apk
       - name: Verify APK version and signature
